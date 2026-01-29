@@ -16,6 +16,7 @@ import { useModelConfiguration } from '@/hooks/meeting-details/useModelConfigura
 import { useTemplates } from '@/hooks/meeting-details/useTemplates';
 import { useCopyOperations } from '@/hooks/meeting-details/useCopyOperations';
 import { useMeetingOperations } from '@/hooks/meeting-details/useMeetingOperations';
+import { useDiarization } from '@/hooks/useDiarization';
 
 import { useRouter } from 'next/navigation';
 
@@ -37,7 +38,8 @@ export default function PageContent({
   console.log('📄 PAGE CONTENT: Initializing with data:', {
     meetingId: meeting.id,
     summaryDataKeys: summaryData ? Object.keys(summaryData) : null,
-    transcriptsCount: meeting.transcripts?.length
+    transcriptsCount: meeting.transcripts?.length,
+    firstTranscript: meeting.transcripts?.[0]
   });
 
   // State
@@ -75,6 +77,9 @@ export default function PageContent({
   const meetingOperations = useMeetingOperations({
     meeting,
   });
+
+  // Diarization
+  const diarization = useDiarization(meeting.id);
 
   // Track page view
   useEffect(() => {
@@ -131,27 +136,36 @@ export default function PageContent({
     summaryGeneration.handleGenerateSummary
   ]);
 
-  // Poll for summary if processing (notes are generating)
+  // Refresh data when summary completes (detected by parent page polling)
   useEffect(() => {
-    if (summaryGeneration.summaryStatus === 'processing' || summaryGeneration.summaryStatus === 'summarizing') {
-      const pollInterval = setInterval(async () => {
-        console.log(`🔄 Polling for summary for meeting ${meeting.id}...`);
-        if (onMeetingUpdated) {
-          await onMeetingUpdated();
-        }
-      }, 3000); // Poll every 3 seconds
-
-      // Stop polling after 2 minutes
-      const timeout = setTimeout(() => {
-        clearInterval(pollInterval);
-      }, 120000);
-
-      return () => {
-        clearInterval(pollInterval);
-        clearTimeout(timeout);
-      };
+    if (summaryGeneration.summaryStatus === 'completed') {
+      console.log('✨ Summary completed, refreshing meeting data...');
+      if (onMeetingUpdated) {
+        onMeetingUpdated();
+      }
     }
-  }, [meeting.id, summaryGeneration.summaryStatus, onMeetingUpdated]);
+  }, [summaryGeneration.summaryStatus, onMeetingUpdated]);
+
+  // AUTO-REFRESH TRANSCRIPT: When diarization completes, refresh meeting data to show speaker labels
+  const [hasRefreshedForDiarization, setHasRefreshedForDiarization] = useState(false);
+  useEffect(() => {
+    if (diarization.status?.status === 'completed' && !hasRefreshedForDiarization) {
+      console.log('✅ Diarization completed, refreshing meeting data to show speaker labels...');
+      setHasRefreshedForDiarization(true);
+      if (onMeetingUpdated) {
+        onMeetingUpdated();
+      }
+    } else if (diarization.status?.status !== 'completed' && hasRefreshedForDiarization) {
+      // Reset if status changes back (e.g. re-running diarization)
+      setHasRefreshedForDiarization(false);
+    }
+  }, [diarization.status?.status, onMeetingUpdated, hasRefreshedForDiarization]);
+
+  // Convert speakers array to map for easier lookup
+  const speakerMap = (diarization.speakers || []).reduce((acc, s) => {
+    acc[s.label] = s.display_name;
+    return acc;
+  }, {} as Record<string, string>);
 
   return (
     <motion.div
@@ -168,6 +182,12 @@ export default function PageContent({
           onCopyTranscript={copyOperations.handleCopyTranscript}
           onOpenMeetingFolder={meetingOperations.handleOpenMeetingFolder}
           isRecording={isRecording}
+          onDiarize={diarization.triggerDiarization}
+          diarizationStatus={diarization.status?.status}
+          isDiarizing={diarization.isDiarizing}
+          speakerMap={speakerMap}
+          meetingId={meeting.id}
+          onTranscriptsUpdate={meetingData.setTranscripts}
         />
 
         <SummaryPanel

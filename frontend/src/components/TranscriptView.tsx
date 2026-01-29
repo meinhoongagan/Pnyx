@@ -7,6 +7,32 @@ import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import { RecordingStatusBar } from './RecordingStatusBar';
 import { motion, AnimatePresence } from 'framer-motion';
 
+// Helper to generate consistent colors for speakers
+const SPEAKER_COLORS = [
+  'text-rose-600 font-bold', 'text-blue-600 font-bold', 'text-green-600 font-bold',
+  'text-orange-600 font-bold', 'text-purple-600 font-bold', 'text-cyan-600 font-bold',
+  'text-indigo-600 font-bold', 'text-pink-600 font-bold'
+];
+
+function getSpeakerColor(speakerLabel: string): string {
+  if (!speakerLabel) return 'text-gray-600 font-bold';
+  // Simple consistent hash
+  let hash = 0;
+  for (let i = 0; i < speakerLabel.length; i++) {
+    hash = speakerLabel.charCodeAt(i) + ((hash << 5) - hash);
+  }
+  const index = Math.abs(hash) % SPEAKER_COLORS.length;
+  return SPEAKER_COLORS[index];
+}
+
+interface SpeakerMap {
+  [label: string]: string;
+}
+
+interface SpeechDetectedEvent {
+  message: string;
+}
+
 interface TranscriptViewProps {
   transcripts: Transcript[];
   isRecording?: boolean;
@@ -14,21 +40,52 @@ interface TranscriptViewProps {
   isProcessing?: boolean; // Is processing/finalizing transcription (hides "Listening..." indicator)
   isStopping?: boolean; // Is recording being stopped (provides immediate UI feedback)
   enableStreaming?: boolean; // Enable streaming effect for live transcription UX
-}
-
-interface SpeechDetectedEvent {
-  message: string;
+  speakerMap?: SpeakerMap; // NEW
+  forceShowSpeakers?: boolean; // NEW: Override to always show speakers (e.g. if diarization is complete)
 }
 
 // Helper function to format seconds as recording-relative time [MM:SS]
 function formatRecordingTime(seconds: number | undefined): string {
-  if (seconds === undefined) return '[--:--]';
+  if (seconds === undefined) return '[00:00]';
 
   const totalSeconds = Math.floor(seconds);
   const minutes = Math.floor(totalSeconds / 60);
   const secs = totalSeconds % 60;
 
   return `[${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
+}
+
+// Helper to format timestamp to IST [HH:MM]
+function formatISTTime(timestamp: string | undefined): string {
+  if (!timestamp) return '[--:--]';
+  try {
+    // If timestamp is already formatted like HH:MM:SS (from backend/frontend during live), parse it
+    // But typically transcript.timestamp is an ISO string or similar.
+    // If it is just a time string, we might need to be careful.
+    // Assuming ISO string or Date string.
+    
+    // Create date object (handling UTC input)
+    // If it's a simple time string like "14:30:00", we might need to prepend a date.
+    // But usually from DB/WebSocket it is full ISO.
+    
+    // Check if it looks like a time string (HH:MM:SS)
+    if (/^\d{2}:\d{2}:\d{2}$/.test(timestamp)) {
+      // It's already time, just return HH:MM
+      return `[${timestamp.substring(0, 5)}]`;
+    }
+
+    const date = new Date(timestamp);
+    if (isNaN(date.getTime())) return '[--:--]';
+
+    return `[${date.toLocaleTimeString('en-IN', { 
+      timeZone: 'Asia/Kolkata', 
+      hour: '2-digit', 
+      minute: '2-digit', 
+      hour12: false 
+    })}]`;
+  } catch (e) {
+    return '[--:--]';
+  }
 }
 
 // Helper function to remove consecutive word repetitions (especially short words ≤2 letters)
@@ -104,7 +161,32 @@ function cleanStopWords(text: string): string {
   return cleanedText;
 }
 
-export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isRecording = false, isPaused = false, isProcessing = false, isStopping = false, enableStreaming = false }) => {
+function getSegmentStyle(state?: string, source?: string): string {
+  // If no state provided but it's diarized, assume confident (legacy support)
+  if (!state && source === 'diarized') return 'border-l-4 border-green-500 pl-3';
+  
+  switch (state) {
+    case 'CONFIDENT':
+      return 'border-l-4 border-green-500 pl-3';
+    case 'UNCERTAIN':
+      return 'border-l-4 border-yellow-500 bg-yellow-50 pl-3';
+    case 'OVERLAP':
+      return 'border-l-4 border-orange-500 bg-orange-50 pl-3';
+    default:
+      return '';
+  }
+}
+
+export const TranscriptView: React.FC<TranscriptViewProps> = ({
+  transcripts,
+  isRecording = false,
+  isPaused = false,
+  isProcessing = false,
+  isStopping = false,
+  enableStreaming = false,
+  speakerMap = {},
+  forceShowSpeakers = false
+}) => {
   const [speechDetected, setSpeechDetected] = useState(false);
 
   // Debug: Log the props to understand what's happening
@@ -148,15 +230,12 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
 
   // Listen for speech-detected event
   useEffect(() => {
-    // For web version, we might use a websocket or just omit this for now.
-    // The visualizer usually gets this from the audio stream directly in web.
     setSpeechDetected(false);
   }, [isRecording]);
 
   // Streaming effect: animate new transcripts character-by-character
   useEffect(() => {
     if (!enableStreaming || !isRecording) {
-      // Clean up if streaming is disabled
       if (streamingIntervalRef.current) {
         clearInterval(streamingIntervalRef.current);
         streamingIntervalRef.current = null;
@@ -166,31 +245,24 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
       return;
     }
 
-    // Find the latest non-partial transcript
-    const latestTranscript = transcripts
-      .slice(-1)[0];
+    const latestTranscript = transcripts.slice(-1)[0];
 
     if (!latestTranscript) return;
 
-    // Check if this is a new transcript we haven't streamed yet (using ref to avoid dependency issues)
     if (lastStreamedIdRef.current !== latestTranscript.id) {
-      // Clear any existing streaming interval
       if (streamingIntervalRef.current) {
         clearInterval(streamingIntervalRef.current);
         streamingIntervalRef.current = null;
       }
 
-      // Mark this transcript as being streamed
       lastStreamedIdRef.current = latestTranscript.id;
-
       const fullText = latestTranscript.text;
 
-      // Fast typewriter effect - complete in 0.8 seconds for snappy feel
-      const TOTAL_DURATION_MS = 800; // 0.8 seconds total - fast and snappy!
-      const INTERVAL_MS = 15; // Update every 15ms for smooth animation
-      const totalTicks = TOTAL_DURATION_MS / INTERVAL_MS; // ~53 ticks
-      const charsPerTick = Math.max(2, Math.ceil(fullText.length / totalTicks)); // At least 2 chars per tick for speed
-      const INITIAL_CHARS = Math.min(5, fullText.length); // Start with first 5 chars visible
+      const TOTAL_DURATION_MS = 800;
+      const INTERVAL_MS = 15;
+      const totalTicks = TOTAL_DURATION_MS / INTERVAL_MS;
+      const charsPerTick = Math.max(2, Math.ceil(fullText.length / totalTicks));
+      const INITIAL_CHARS = Math.min(5, fullText.length);
       let charIndex = INITIAL_CHARS;
 
       setStreamingTranscript({
@@ -203,7 +275,6 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
         charIndex += charsPerTick;
 
         if (charIndex >= fullText.length) {
-          // Streaming complete
           clearInterval(streamingIntervalRef.current!);
           streamingIntervalRef.current = null;
           setStreamingTranscript(null);
@@ -243,17 +314,53 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
       </AnimatePresence>
 
       {transcripts?.map((transcript, index) => {
-        const isStreaming = streamingTranscript?.id === transcript.id;
+        // Check if speaker changed from previous transcript
+        const prevTranscript = index > 0 ? transcripts[index - 1] : null;
+
+        // RESOLVE SPEAKER: Default to "Speaker 0" if missing (matches Copy behavior)
+        const resolvedSpeaker = transcript.speaker || 'Speaker 0';
+        const prevResolvedSpeaker = prevTranscript ? (prevTranscript.speaker || 'Speaker 0') : null;
+
+        // RESOLVE SOURCE: Default to 'live' if missing (safe fallback)
+        const source = transcript.source || 'live';
+        const isLive = source === 'live';
+        
+        let showSpeaker = false;
+        if (isLive && !forceShowSpeakers) {
+             // LIVE: Only show if it's NOT Speaker 0
+             // (User wants to hide Speaker 0 during live view)
+             showSpeaker = resolvedSpeaker !== 'Speaker 0';
+        } else {
+             // DIARIZED (or Forced): Always show the label
+             showSpeaker = true;
+        }
+
+        // DEDUPLICATION: Only show if it changed from the previous segment
+        // Skip deduplication if:
+        // 1. Forced by parent prop (forceShowSpeakers) - e.g. Diarization Completed view
+        // 2. OR it is explicitly a diarized segment (source != 'live') - User wants to see every label to match Copy format
+        const shouldDeduplicate = !forceShowSpeakers && isLive;
+
+        if (index > 0 && prevResolvedSpeaker === resolvedSpeaker && shouldDeduplicate) {
+             showSpeaker = false;
+        }
+
+        const speakerName = speakerMap[resolvedSpeaker] || resolvedSpeaker;
+
+        // SAFE GUARD: Ensure both sides are defined and valid strings before comparing
+        const isStreaming = !!streamingTranscript && 
+                           !!transcript.id && 
+                           streamingTranscript.id === transcript.id;
+        
         const textToShow = isStreaming ? streamingTranscript.visibleText : transcript.text;
-        // Clean up text for display - remove repetitions and filler words
         const filteredText = cleanStopWords(textToShow);
-        // Show [Silence] ONLY if the ORIGINAL transcript was empty (not just after filtering)
         const originalWasEmpty = transcript.text.trim() === '';
         const displayText = originalWasEmpty && !isStreaming ? '[Silence]' : filteredText;
 
-        // Sizer text: use cleaned version for proper sizing, fallback to [Silence] only if original was empty
         const sizerText = cleanStopWords(isStreaming ? streamingTranscript.fullText : transcript.text)
           || (originalWasEmpty && !isStreaming ? '[Silence]' : '');
+
+        const segmentStyle = getSegmentStyle(transcript.alignment_state, transcript.source);
 
         return (
           <motion.div
@@ -261,26 +368,34 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
             initial={{ opacity: 0, y: 5 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.15 }}
-            className="mb-3"
+            className={`mb-3 ${segmentStyle}`}
           >
             <div className="flex items-start gap-2">
               <Tooltip>
                 <TooltipTrigger>
                   <span className="text-xs text-gray-400 mt-1 flex-shrink-0 min-w-[50px]">
-                    {transcript.audio_start_time !== undefined
-                      ? formatRecordingTime(transcript.audio_start_time)
-                      : transcript.timestamp}
+                    {isRecording 
+                      ? formatISTTime(transcript.timestamp)
+                      : (transcript.audio_start_time != null 
+                        ? formatRecordingTime(transcript.audio_start_time) 
+                        : formatISTTime(transcript.timestamp))}
                   </span>
                 </TooltipTrigger>
                 <TooltipContent>
-                  {transcript.duration !== undefined && (
+                  {transcript.duration != null && (
                     <span className="text-xs text-gray-400">
                       {transcript.duration.toFixed(1)}s
-                      {transcript.confidence !== undefined && (
+                      {transcript.confidence != null && (
                         <ConfidenceIndicator
                           confidence={transcript.confidence}
                           showIndicator={showConfidence}
                         />
+                      )}
+                      {transcript.alignment_state === 'UNCERTAIN' && (
+                        <span className="ml-2 text-yellow-600 font-bold" title="Low confidence alignment">⚠️ Uncertain</span>
+                      )}
+                      {transcript.alignment_state === 'OVERLAP' && (
+                        <span className="ml-2 text-orange-600 font-bold" title="Multiple speakers detected">👥 Overlap</span>
                       )}
                     </span>
                   )}
@@ -290,24 +405,19 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
                 {isStreaming ? (
                   // Streaming transcript - show in bubble (full width)
                   <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
-                    <div className="relative">
-                      <p className="text-base text-gray-800 leading-relaxed" style={{ visibility: 'hidden' }}>
-                        {sizerText}
-                      </p>
-                      <p className="text-base text-gray-800 leading-relaxed absolute top-0 left-0">
-                        {displayText}
-                      </p>
-                    </div>
-                  </div>
-                ) : (
-                  // Regular transcript - simple text
-                  <div className="relative">
-                    <p className="text-base text-gray-800 leading-relaxed" style={{ visibility: 'hidden' }}>
-                      {sizerText}
-                    </p>
-                    <p className="text-base text-gray-800 leading-relaxed absolute top-0 left-0">
+                    <p className="text-base text-gray-800 leading-relaxed">
                       {displayText}
                     </p>
+                  </div>
+                ) : (
+                  // Regular transcript - direct text for easy copy-paste
+                  <div className="text-base text-gray-800 leading-relaxed">
+                    {showSpeaker && (
+                      <span className={`font-semibold mr-1 ${getSpeakerColor(resolvedSpeaker)}`}>
+                        {speakerName}:
+                      </span>
+                    )}
+                    <span>{displayText}</span>
                   </div>
                 )}
               </div>
