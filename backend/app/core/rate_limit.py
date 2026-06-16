@@ -57,6 +57,12 @@ limiter = Limiter(
     default_limits=DEFAULT_LIMITS,
     headers_enabled=True,
     storage_uri=os.getenv("RATELIMIT_STORAGE", "memory://"),
+    # Fail OPEN: if the storage backend (Redis in prod) is unreachable, allow
+    # the request through instead of 500-ing. Rate limiting is an anti-abuse
+    # protective layer, not a correctness gate — a Redis blip must not take the
+    # whole API down. Without this, slowapi forwards the storage ConnectionError
+    # to its rate-limit handler, which crashes on `exc.detail` (AttributeError).
+    swallow_errors=True,
 )
 
 
