@@ -83,6 +83,8 @@ pub fn run() {
       meeting_detector::check_screen_recording_access,
       #[cfg(target_os = "macos")]
       meeting_detector::request_screen_recording_access,
+      #[cfg(target_os = "macos")]
+      meeting_detector::open_screen_recording_settings,
     ])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");

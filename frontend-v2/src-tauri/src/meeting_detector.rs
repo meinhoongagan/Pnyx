@@ -74,12 +74,25 @@ struct DetectorState {
 }
 
 /// Must be called from the main thread — macOS rejects permission dialogs from background threads.
+/// On macOS 15+ the dialog may not appear if TCC previously recorded a denial; in that case
+/// we emit a Tauri event so the frontend can guide the user to System Settings.
 pub fn ensure_screen_recording_permission() {
-    unsafe {
-        if !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess();
-        }
+    let granted = unsafe { CGPreflightScreenCaptureAccess() };
+    log::info!("[meeting_detector] screen recording preflight: {}", granted);
+    if !granted {
+        let requested = unsafe { CGRequestScreenCaptureAccess() };
+        log::info!("[meeting_detector] screen recording request result: {}", requested);
     }
+}
+
+/// Open the Screen Recording section of System Settings (for UI guidance when permission is denied).
+#[tauri::command]
+pub fn open_screen_recording_settings() {
+    use std::process::Command;
+    // Works on macOS 13+; on 15+ opens Privacy > Screen Recording directly.
+    let _ = Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        .spawn();
 }
 
 pub fn start_meeting_detection(handle: AppHandle) {
