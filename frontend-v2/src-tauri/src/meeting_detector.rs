@@ -74,14 +74,28 @@ struct DetectorState {
 }
 
 /// Must be called from the main thread — macOS rejects permission dialogs from background threads.
-/// On macOS 15+ the dialog may not appear if TCC previously recorded a denial; in that case
-/// we emit a Tauri event so the frontend can guide the user to System Settings.
+///
+/// On macOS 26 (Tahoe) CGPreflightScreenCaptureAccess() returns `true` even when
+/// kCGWindowName access is not yet granted — the old API changed meaning. We use
+/// SCShareableContent::get() from ScreenCaptureKit, which is the modern canonical
+/// trigger for the Screen Recording permission dialog on macOS 13+.
 pub fn ensure_screen_recording_permission() {
-    let granted = unsafe { CGPreflightScreenCaptureAccess() };
-    log::info!("[meeting_detector] screen recording preflight: {}", granted);
-    if !granted {
-        let requested = unsafe { CGRequestScreenCaptureAccess() };
-        log::info!("[meeting_detector] screen recording request result: {}", requested);
+    let preflight = unsafe { CGPreflightScreenCaptureAccess() };
+    log::info!("[meeting_detector] screen recording preflight (legacy): {}", preflight);
+
+    // ScreenCaptureKit get() is the correct modern API to trigger the permission dialog.
+    // It blocks briefly, fails with an error if permission is denied, and — critically —
+    // always registers the app in System Settings > Screen Recording.
+    use screencapturekit::prelude::SCShareableContent;
+    match SCShareableContent::get() {
+        Ok(_) => {
+            log::info!("[meeting_detector] SCShareableContent::get() succeeded — screen recording granted");
+        }
+        Err(e) => {
+            log::warn!("[meeting_detector] SCShareableContent::get() failed ({e:?}) — screen recording denied or not yet requested");
+            // Also try the legacy API in case SCK dialog was suppressed.
+            unsafe { CGRequestScreenCaptureAccess() };
+        }
     }
 }
 
