@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  macOS usage descriptions merged into the app bundle by Tauri (Phase 2).
+
+  - NSMicrophoneUsageDescription is REQUIRED: macOS terminates the app on first
+    microphone access if this string is absent.
+  - ScreenCaptureKit system-audio capture triggers the Screen Recording TCC
+    prompt at runtime; macOS uses a generic system string for it, so there is no
+    corresponding Info.plist key to set here.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Pnyx records your microphone to transcribe meetings.</string>
+    <key>NSUserNotificationUsageDescription</key>
+    <string>Pnyx sends reminders when your meetings are about to start.</string>
+</dict>
+</plist>
