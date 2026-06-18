@@ -246,14 +246,14 @@ export async function initDesktopBridge(
     // Non-calendar meeting detection (Zoom/Teams launch or Google Meet window)
     await listen<DetectedMeeting>('meeting://detected', event => {
       const meeting = event.payload
+      // Always fire a system notification (like Granola) so the user sees it
+      // even when Pnyx is in the background or behind other windows.
+      void notify(
+        `Looks like you're in a ${meeting.source} meeting`,
+        'Open Pnyx to start recording'
+      )
       if (onMeetingDetected) {
         onMeetingDetected(meeting)
-      } else {
-        // Default: send a native notification
-        void notify(
-          `${meeting.source} meeting detected`,
-          'Click to start capturing in Pnyx'
-        )
       }
     })
   } catch (err) {

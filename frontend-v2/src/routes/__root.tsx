@@ -58,7 +58,7 @@ function AppShellInner() {
         <MeetingDetectedBanner
           onStartRecording={() => {
             setDetectedMeeting(null)
-            navigate({ to: '/record' })
+            navigate({ to: '/recording' })
           }}
         />
       )}
