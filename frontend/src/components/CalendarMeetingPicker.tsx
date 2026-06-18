@@ -98,8 +98,8 @@ export function CalendarMeetingPicker({ open, onOpenChange, onSelectMeeting }: C
                     ) : events.length === 0 ? (
                         <div className="text-center py-8 text-gray-500">
                             <CalendarIcon className="h-10 w-10 mx-auto text-gray-300 mb-3" />
-                            <p>No upcoming meetings with participants found in the next 12 hours.</p>
-                            <p className="text-sm mt-1">Calendar labels and empty events are hidden.</p>
+                            <p>No upcoming meetings found in the next 24 hours.</p>
+                            <p className="text-sm mt-1">Make sure your calendar is connected in Settings.</p>
                         </div>
                     ) : (
                         <div className="space-y-3">

@@ -43,7 +43,7 @@ reminder_email_service = CalendarReminderEmailService()
 @router.get("/upcoming-meetings")
 async def get_upcoming_meetings(current_user: User = Depends(get_current_user)):
     try:
-        events = await db.get_upcoming_calendar_events(current_user.email, provider="google")
+        events = await db.get_upcoming_calendar_events(current_user.email, provider="google", hours=48)
         return {"status": "success", "events": events}
     except Exception as e:
         logger.error(f"Failed to fetch upcoming meetings: {e}")

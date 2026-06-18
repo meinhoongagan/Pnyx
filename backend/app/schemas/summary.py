@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Literal, Optional
 
 
@@ -22,25 +22,28 @@ class MeetingNotes(BaseModel):
     """Represents the meeting notes"""
 
     meeting_name: str
-    sections: List[Section] = []
+    sections: List[Section] = Field(default_factory=list)
 
 
 class People(BaseModel):
     """Represents the people in the meeting."""
 
     title: str
-    blocks: List[Block] = []
+    blocks: List[Block] = Field(default_factory=list)
+
+
+PeopleModel = People
+MeetingNotesModel = MeetingNotes
 
 
 class SummaryResponse(BaseModel):
     """Represents the meeting summary response based on a section of the transcript"""
 
     MeetingName: Optional[str] = "Untitled Meeting"
-    # Using forward references as string because classes are defined above but referenced here
-    People: Optional["People"] = None
+    People: Optional[PeopleModel] = None
     SessionSummary: Optional[Section] = None
     CriticalDeadlines: Optional[Section] = None
     KeyItemsDecisions: Optional[Section] = None
     ImmediateActionItems: Optional[Section] = None
     NextSteps: Optional[Section] = None
-    MeetingNotes: Optional["MeetingNotes"] = None
+    MeetingNotes: Optional[MeetingNotesModel] = None

@@ -228,7 +228,7 @@ async def catch_up(
         notes_provider = os.getenv("NOTES_SUMMARY_PROVIDER", "gemini").lower().strip()
         if (not request.model or request.model == "gemini") and notes_provider == "openai":
             request.model = "openai"
-            request.model_name = os.getenv("NOTES_SUMMARY_MODEL", "gpt-5.4").strip()
+            request.model_name = os.getenv("NOTES_SUMMARY_MODEL", "gpt-4o-mini").strip()
             logger.info("Overriding Gemini catch-up model to OpenAI due to NOTES_SUMMARY_PROVIDER setting")
 
         logger.info(
@@ -409,7 +409,7 @@ Quick Catch-Up Summary:"""
                             
                             from openai import AsyncOpenAI
                             client = AsyncOpenAI(api_key=openai_key)
-                            openai_model = os.getenv("NOTES_SUMMARY_MODEL", "gpt-5.4").strip()
+                            openai_model = os.getenv("NOTES_SUMMARY_MODEL", "gpt-4o-mini").strip()
                             stream = await client.chat.completions.create(
                                 messages=[{"role": "user", "content": catch_up_prompt}],
                                 model=openai_model,

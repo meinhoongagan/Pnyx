@@ -104,6 +104,34 @@ except ImportError:
 
 app.add_middleware(SecurityHeadersMiddleware)
 
+# --- Sanitize 5xx error detail in production ---------------------------------
+# Many routers raise `HTTPException(status_code=500, detail=str(e))`, which leaks
+# internal error text (DB/asyncpg messages, file paths, library internals) to the
+# client. This handler strips 5xx detail in production while logging the real
+# error server-side. 4xx details are intentional/user-facing and pass through
+# unchanged, as do any exception headers (WWW-Authenticate, Retry-After, ...).
+from starlette.exceptions import HTTPException as _StarletteHTTPException
+from fastapi.responses import JSONResponse as _JSONResponse
+
+_IS_PRODUCTION = os.getenv("ENVIRONMENT", "development").lower() == "production"
+
+
+async def _sanitizing_http_exception_handler(request: Request, exc: _StarletteHTTPException):
+    detail = exc.detail
+    if _IS_PRODUCTION and exc.status_code >= 500:
+        logger.error(
+            "[5xx] %s %s -> %s", request.method, request.url.path, detail
+        )
+        detail = "Internal server error"
+    return _JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": detail},
+        headers=getattr(exc, "headers", None),
+    )
+
+
+app.add_exception_handler(_StarletteHTTPException, _sanitizing_http_exception_handler)
+
 # --- CORS --------------------------------------------------------------------
 # Origins are env-driven so prod doesn't ship localhost in the allowlist.
 _ENV = os.getenv("ENVIRONMENT", "development").lower()

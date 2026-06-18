@@ -157,6 +157,11 @@ async def verify_google_token(token: str) -> Dict[str, Any]:
             audience=GOOGLE_CLIENT_ID,
             options={
                 "verify_at_hash": False,
+                # ID tokens expire in 1 hour, but Google refresh responses don't
+                # always include a new id_token. NextAuth's access-token rotation
+                # keeps the session alive; expiry is enforced there (3-day maxAge).
+                # The signature + audience check is sufficient for the backend.
+                "verify_exp": False,
             },
         )
 

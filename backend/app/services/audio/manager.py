@@ -65,10 +65,8 @@ class StreamingTranscriptionManager:
             self.vad = SimpleVAD(threshold=simple_threshold)
             logger.info("ℹ️ SimpleVAD initialized as fallback")
 
-        # Optimized for live feedback: short enough to surface early partials,
-        # while still leaving overlap for Whisper context and deduplication.
-        initial_window_ms = int(os.getenv("STREAMING_WINDOW_MS_BASE", "4500"))
-        initial_slide_ms = int(os.getenv("STREAMING_SLIDE_MS_BASE", "1000"))
+        initial_window_ms = int(os.getenv("STREAMING_WINDOW_MS_BASE", "2000"))
+        initial_slide_ms = int(os.getenv("STREAMING_SLIDE_MS_BASE", "500"))
         self.buffer = RollingAudioBuffer(
             window_duration_ms=initial_window_ms,
             slide_duration_ms=initial_slide_ms,
@@ -109,6 +107,7 @@ class StreamingTranscriptionManager:
         self.first_stable_emit_latency_seconds: Optional[float] = None
         self.transcription_in_flight = False
         self.pending_transcription_task: Optional[asyncio.Task] = None
+        self.last_audio_received_time: float = 0.0  # wall-clock of last chunk, any amplitude
         self.session_wallclock_start = time.time()
         self.stability_threshold = float(
             os.getenv("STREAMING_STABILITY_THRESHOLD", "0.55")
@@ -117,7 +116,7 @@ class StreamingTranscriptionManager:
             os.getenv("STREAMING_MIN_BOUNDARY_SCORE", "0.45")
         )
         self.silence_force_flush_ms = float(
-            os.getenv("STREAMING_SILENCE_FORCE_FLUSH_MS", "3200")
+            os.getenv("STREAMING_SILENCE_FORCE_FLUSH_MS", "1200")
         )
         self.silence_min_words = int(os.getenv("STREAMING_SILENCE_MIN_WORDS", "4"))
         self.silence_min_boundary_score = float(
@@ -139,19 +138,19 @@ class StreamingTranscriptionManager:
         self.current_policy_name = "base"
         self.window_policy_switches = 0
         self.recent_speech_flags = deque(maxlen=120)
-        self.base_window_ms = int(os.getenv("STREAMING_WINDOW_MS_BASE", "4500"))
-        self.base_slide_ms = int(os.getenv("STREAMING_SLIDE_MS_BASE", "1000"))
+        self.base_window_ms = int(os.getenv("STREAMING_WINDOW_MS_BASE", "2000"))
+        self.base_slide_ms = int(os.getenv("STREAMING_SLIDE_MS_BASE", "500"))
         self.high_density_window_ms = int(
-            os.getenv("STREAMING_WINDOW_MS_HIGH_DENSITY", "8000")
+            os.getenv("STREAMING_WINDOW_MS_HIGH_DENSITY", "3000")
         )
         self.high_density_slide_ms = int(
-            os.getenv("STREAMING_SLIDE_MS_HIGH_DENSITY", "2500")
+            os.getenv("STREAMING_SLIDE_MS_HIGH_DENSITY", "800")
         )
         self.low_density_window_ms = int(
-            os.getenv("STREAMING_WINDOW_MS_LOW_DENSITY", "5000")
+            os.getenv("STREAMING_WINDOW_MS_LOW_DENSITY", "2500")
         )
         self.low_density_slide_ms = int(
-            os.getenv("STREAMING_SLIDE_MS_LOW_DENSITY", "1500")
+            os.getenv("STREAMING_SLIDE_MS_LOW_DENSITY", "700")
         )
 
         # SMART TIMER CONFIG
@@ -172,15 +171,13 @@ class StreamingTranscriptionManager:
         self.last_speech_time = time.time()  # Track last time speech was detected
 
         # Smart trigger thresholds
-        self.silence_threshold_ms = 1000  # 1.0s silence → finalize
-        self.max_buffer_duration_ms = 4500  # base max → force finalize (matches window)
-        self.punctuation_min_duration_ms = 2000  # Punctuation + 2s → finalize
-        self.min_transcription_interval = (
-            1.5  # Check frequently enough for live partials without hammering Groq
-        )
+        self.silence_threshold_ms = 500   # 0.5s silence → finalize
+        self.max_buffer_duration_ms = 2000  # base max → force finalize (matches window)
+        self.punctuation_min_duration_ms = 1000  # Punctuation + 1s → finalize
+        self.min_transcription_interval = 0.7  # fire every 700ms for Granola-like speed
 
         logger.info(
-            "✅ StreamingTranscriptionManager initialized (SMART TIMER: 1.0s silence, 6s max)"
+            "✅ StreamingTranscriptionManager initialized (SMART TIMER: 0.5s silence, 2s window, 700ms interval)"
         )
         if self.adaptive_window_enabled:
             self._set_window_policy("base", self.base_window_ms, self.base_slide_ms)
@@ -499,6 +496,7 @@ class StreamingTranscriptionManager:
 
         # Track processing time for performance monitoring
         start_time = time.time()
+        self.last_audio_received_time = start_time  # updated on every chunk, regardless of VAD
 
         current_end_time = timestamp + chunk_duration
 
@@ -614,17 +612,19 @@ class StreamingTranscriptionManager:
 
         # 1. Buffer is full (or we want a fast start)
         # 2. Enough time passed since last transcribe
-        # 3. We have heard speech recently (within the window duration)
-        #    This prevents transcribing 12s of pure silence.
-        has_recent_speech = (current_time - self.last_speech_time) < (
-            self.buffer.window_duration_ms / 1000
+        # 3. We have heard speech recently (VAD), OR audio is actively flowing.
+        #    The audio-presence fallback handles cases where SimpleVAD amplitude
+        #    threshold is above the desktop-capture mic level — Groq will return
+        #    empty text for truly silent windows, which is handled gracefully.
+        has_recent_speech = (
+            (current_time - self.last_speech_time) < (self.buffer.window_duration_ms / 1000)
+            or (self.last_audio_received_time > 0 and (current_time - self.last_audio_received_time) < 10.0)
         )
 
-        # Allow transcribing earlier than 6 seconds for the very first utterance
+        # Fire first transcription as soon as we have ~700ms of audio — Granola-like speed.
         is_first_transcription = self.last_transcription_time == 0
-        can_fast_start = is_first_transcription and buffer_duration >= 2500
-        # Reduce wait time slightly for faster updates
-        dynamic_interval = 2.0 if is_first_transcription else self.min_transcription_interval
+        can_fast_start = is_first_transcription and buffer_duration >= 700
+        dynamic_interval = 0.0 if is_first_transcription else self.min_transcription_interval
 
         if (is_full or can_fast_start) and time_since_last >= dynamic_interval:
             if has_recent_speech:

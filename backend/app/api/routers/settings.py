@@ -102,7 +102,7 @@ async def get_model_config(current_user: User = Depends(get_current_user)):
     if notes_provider == "openai":
         config = {
             "provider": "openai",
-            "model": os.getenv("NOTES_SUMMARY_MODEL", "gpt-5.4").strip(),
+            "model": os.getenv("NOTES_SUMMARY_MODEL", "gpt-4o-mini").strip(),
             "whisperModel": "large-v3",
         }
     else:

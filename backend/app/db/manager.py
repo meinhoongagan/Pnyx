@@ -215,7 +215,13 @@ class DatabaseManager:
                         """
                         UPDATE summary_processes 
                         SET status = $1, updated_at = $2, start_time = $3, error = NULL,
-                            result_object_path = NULL, result_sha256 = NULL, result_byte_size = NULL
+                            end_time = NULL,
+                            chunk_count = NULL,
+                            processing_time = NULL,
+                            metadata = NULL,
+                            result_object_path = NULL,
+                            result_sha256 = NULL,
+                            result_byte_size = NULL
                         WHERE meeting_id = $4
                         """,
                         "PENDING",
@@ -329,6 +335,7 @@ class DatabaseManager:
                         params.append(processing_time)
                         param_idx += 1
 
+                    if metadata is not None:
                         # Merge with existing metadata to preserve encryption keys from OTHER sessions
                         # (e.g., post_recording might have set encryption.audio in a different row)
                         existing_row = await conn.fetchval(
@@ -2088,12 +2095,47 @@ class DatabaseManager:
         user_email: str,
         provider: str,
         events: List[Dict],
+        time_min: Optional[datetime] = None,
+        time_max: Optional[datetime] = None,
     ):
-        if not events:
-            return
-
         now = datetime.utcnow()
         async with self._get_connection() as conn:
+            if time_min and time_max:
+                event_ids = [e["event_id"] for e in events]
+                if event_ids:
+                    await conn.execute(
+                        """
+                        DELETE FROM calendar_events
+                        WHERE user_email = $1
+                          AND provider = $2
+                          AND start_time >= $3
+                          AND start_time <= $4
+                          AND event_id NOT IN (SELECT unnest($5::text[]))
+                    """,
+                        user_email,
+                        provider,
+                        time_min,
+                        time_max,
+                        event_ids,
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        DELETE FROM calendar_events
+                        WHERE user_email = $1
+                          AND provider = $2
+                          AND start_time >= $3
+                          AND start_time <= $4
+                    """,
+                        user_email,
+                        provider,
+                        time_min,
+                        time_max,
+                    )
+
+            if not events:
+                return
+
             for event in events:
                 await conn.execute(
                     """
@@ -2387,9 +2429,9 @@ class DatabaseManager:
             }
 
     async def get_upcoming_calendar_events(
-        self, user_email: str, provider: str = "google", hours: int = 12
+        self, user_email: str, provider: str = "google", hours: int = 24
     ) -> List[Dict]:
-        """Fetch all calendar events for a user within a time window from now."""
+        """Fetch calendar events starting from 30 min ago up to `hours` from now."""
 
         def _to_ist_iso(value):
             if not value:
@@ -2400,17 +2442,6 @@ class DatabaseManager:
                 return value.astimezone(IST).isoformat()
             return value
 
-        def _has_real_participants(attendees: List[Dict]) -> bool:
-            for attendee in attendees or []:
-                if isinstance(attendee, dict):
-                    email = str(attendee.get("email") or "").strip()
-                    name = str(attendee.get("name") or "").strip()
-                    if email or name:
-                        return True
-                elif str(attendee or "").strip():
-                    return True
-            return False
-
         async with self._get_connection() as conn:
             rows = await conn.fetch(
                 """
@@ -2419,8 +2450,9 @@ class DatabaseManager:
                 FROM calendar_events
                 WHERE user_email = $1
                   AND provider = $2
-                  AND start_time BETWEEN (NOW() - make_interval(hours := $3)) AND (NOW() + make_interval(hours := $3))
-                ORDER BY ABS(EXTRACT(EPOCH FROM (start_time - NOW()))) ASC
+                  AND start_time >= (NOW() - INTERVAL '30 minutes')
+                  AND start_time <= (NOW() + make_interval(hours := $3))
+                ORDER BY start_time ASC
                 LIMIT 100
             """,
                 user_email,
@@ -2436,8 +2468,6 @@ class DatabaseManager:
                     if isinstance(attendees_raw, str)
                     else attendees_raw
                 )
-                if not _has_real_participants(attendees):
-                    continue
                 upcoming_events.append(
                     {
                         "event_id": row["event_id"],

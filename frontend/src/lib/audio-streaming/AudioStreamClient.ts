@@ -64,6 +64,7 @@ export interface StreamingCallbacks {
 }
 
 import { wsUrl } from '../config';
+import { isDesktop, type AudioFrame } from '../platform';
 
 export class AudioStreamClient {
   private audioContext: AudioContext | null = null;
@@ -94,6 +95,9 @@ export class AudioStreamClient {
   private audioWatchdogInterval: NodeJS.Timeout | null = null;
   private visibilityHandler: (() => void) | null = null;
   private focusHandler: (() => void) | null = null;
+  // Desktop (Tauri) native-capture mode: PCM comes from a Rust channel instead
+  // of getUserMedia/AudioWorklet. The WebSocket/reconnect/queue layer is shared.
+  private isDesktopCapture: boolean = false;
 
   constructor(
     private wsUrlOverride: string = wsUrl
@@ -123,6 +127,15 @@ export class AudioStreamClient {
     this.meetingId = meetingId || null;
     this.authToken = authToken || null;
     this.recordingStartTime = 0; // Will be set after AudioContext creation
+    this.isDesktopCapture = false;
+
+    // Desktop (Tauri) path: capture system audio + mic natively in Rust.
+    // Skips getUserMedia / AudioContext / AudioWorklet entirely; the
+    // WebSocket/reconnect/queue/heartbeat layer below is reused unchanged.
+    if (isDesktop()) {
+      await this.startDesktopCapture();
+      return;
+    }
 
     try {
       console.log('[AudioStream] Starting pipeline...');
@@ -173,32 +186,7 @@ export class AudioStreamClient {
         const currentTime = this.audioContext.currentTime;
         const timestamp = currentTime - this.recordingStartTime;
 
-        // Create combined buffer: [8 bytes timestamp] + [audio data]
-        const combined = new ArrayBuffer(8 + audioChunk.byteLength);
-        const view = new DataView(combined);
-
-        // Write timestamp (Float64, Little Endian)
-        // This is the SOURCE OF TRUTH for timing - client-side, hardware-synced
-        view.setFloat64(0, timestamp, true);
-
-        // Copy audio data
-        new Int16Array(combined, 8).set(new Int16Array(audioChunk));
-
-        // If connected, send immediately
-        if (this.websocket?.readyState === WebSocket.OPEN) {
-          this.flushQueue(); // Send any buffered data first
-          this.websocket.send(combined);
-        } else {
-          // If disconnected, buffer the audio
-          if (this.audioQueue.length >= this.maxBufferedChunks) {
-            this.audioQueue.shift();
-          }
-          this.audioQueue.push(combined);
-
-          if (this.audioQueue.length % 50 === 0) {
-            console.warn(`[AudioStream] Buffering... Queue size: ${this.audioQueue.length}`);
-          }
-        }
+        this.sendOrQueuePcm(new Int16Array(audioChunk), timestamp);
       };
 
       this.mediaStreamSource.connect(this.audioWorklet);
@@ -211,6 +199,91 @@ export class AudioStreamClient {
     } catch (error) {
       console.error('[AudioStream] Start failed:', error);
       this.cleanup();
+      throw error;
+    }
+  }
+
+  /**
+   * Frame a PCM chunk with its timestamp and either send it immediately or
+   * buffer it while reconnecting. Shared by the web (AudioWorklet) and desktop
+   * (Tauri channel) capture paths so the wire format and backpressure behaviour
+   * are byte-identical.
+   *
+   * Wire format: [8-byte Float64 LE timestamp seconds][Int16 LE PCM samples]
+   */
+  private sendOrQueuePcm(pcm: Int16Array, timestamp: number): void {
+    // Create combined buffer: [8 bytes timestamp] + [audio data]
+    const combined = new ArrayBuffer(8 + pcm.byteLength);
+    const view = new DataView(combined);
+
+    // Write timestamp (Float64, Little Endian)
+    // This is the SOURCE OF TRUTH for timing - client-side, hardware-synced
+    view.setFloat64(0, timestamp, true);
+
+    // Copy audio data
+    new Int16Array(combined, 8).set(pcm);
+
+    // If connected, send immediately
+    if (this.websocket?.readyState === WebSocket.OPEN) {
+      this.flushQueue(); // Send any buffered data first
+      this.websocket.send(combined);
+    } else {
+      // If disconnected, buffer the audio
+      if (this.audioQueue.length >= this.maxBufferedChunks) {
+        this.audioQueue.shift();
+      }
+      this.audioQueue.push(combined);
+
+      if (this.audioQueue.length % 50 === 0) {
+        console.warn(`[AudioStream] Buffering... Queue size: ${this.audioQueue.length}`);
+      }
+    }
+  }
+
+  /**
+   * Desktop capture path (Tauri). Rust captures system audio + mic, resamples
+   * to 16 kHz mono Int16, sums them, and emits AudioFrames over a Channel.
+   * Those frames feed the exact same send/queue path the AudioWorklet uses on
+   * web — only the PCM *source* differs. The WebSocket reconnect/heartbeat/queue
+   * machinery below is identical to the web path.
+   */
+  private async startDesktopCapture(): Promise<void> {
+    console.log('[AudioStream] Starting desktop native capture pipeline...');
+    this.isDesktopCapture = true;
+
+    // Lazy-load the Tauri core API so the web bundle never evaluates it.
+    const { Channel, invoke } = await import('@tauri-apps/api/core');
+
+    // Defensively stop any previously stuck capture before starting a new one.
+    // If the app crashed or navigated away mid-recording, the Rust CAPTURE mutex
+    // stays "Some" and the next start() call returns "capture already running".
+    try { await invoke('stop_system_capture'); } catch { /* already stopped, fine */ }
+
+    try {
+      // Connect WebSocket first (reuses the full retry/reconnect stack).
+      await this.connectWithRetry();
+
+      // Mark streaming before capture starts so early frames are not dropped.
+      this.isStreaming = true;
+
+      // Bridge Rust AudioFrame channel → shared send/queue path.
+      const channel = new Channel<AudioFrame>();
+      channel.onmessage = (frame) => {
+        // Drop frames while stopped or user-paused (desktop has no AudioContext
+        // to suspend, so pausing == not forwarding captured audio).
+        if (!this.isStreaming || this.userPaused) return;
+        // frame.timestamp_secs is seconds-since-capture-start from a Rust
+        // monotonic clock — same units as the web AudioContext timestamp.
+        this.sendOrQueuePcm(Int16Array.from(frame.pcm), frame.timestamp_secs);
+      };
+
+      await invoke('start_system_capture', { channel });
+      console.log('[AudioStream] ✅ Desktop native capture started');
+    } catch (error) {
+      console.error('[AudioStream] Desktop capture start failed:', error);
+      this.isStreaming = false;
+      this.isDesktopCapture = false;
+      await this.cleanup();
       throw error;
     }
   }
@@ -419,6 +492,18 @@ export class AudioStreamClient {
     this.userPaused = false;
     this.stopHeartbeat();
     this.stopAudioWatchdog();
+
+    // 0. Desktop: stop native capture FIRST so no more frames are emitted.
+    if (this.isDesktopCapture) {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        await invoke('stop_system_capture');
+        console.log('[AudioStream] ✅ Native capture stopped');
+      } catch (error) {
+        console.warn('[AudioStream] stop_system_capture failed:', error);
+      }
+      this.isDesktopCapture = false;
+    }
 
     // 1. IMMEDIATELY stop the microphone to prevent any further audio capture.
     //    This ensures the browser mic indicator turns off right away.
@@ -643,6 +728,12 @@ export class AudioStreamClient {
    * Pause the audio stream by suspending the audio context
    */
   async pause(): Promise<void> {
+    if (this.isDesktopCapture) {
+      // No AudioContext to suspend on desktop; gate frame forwarding instead.
+      this.userPaused = true;
+      console.log('[AudioStream] Paused (desktop — frames gated)');
+      return;
+    }
     if (this.audioContext && this.audioContext.state === 'running') {
       console.log('[AudioStream] Pausing...');
       this.userPaused = true;
@@ -655,6 +746,11 @@ export class AudioStreamClient {
    * Resume the audio stream
    */
   async resume(): Promise<void> {
+    if (this.isDesktopCapture) {
+      this.userPaused = false;
+      console.log('[AudioStream] Resumed (desktop)');
+      return;
+    }
     if (this.audioContext && this.audioContext.state === 'suspended') {
       console.log('[AudioStream] Resuming...');
       this.userPaused = false;
@@ -667,6 +763,7 @@ export class AudioStreamClient {
    * Check if stream is paused
    */
   isPaused(): boolean {
+    if (this.isDesktopCapture) return this.userPaused;
     return this.audioContext?.state === 'suspended';
   }
 
@@ -674,6 +771,10 @@ export class AudioStreamClient {
    * Get current streaming status
    */
   isActive(): boolean {
+    if (this.isDesktopCapture) {
+      // No AudioContext on desktop; liveness is streaming + open socket.
+      return this.isStreaming && this.websocket?.readyState === WebSocket.OPEN;
+    }
     return this.isStreaming &&
            this.websocket?.readyState === WebSocket.OPEN &&
            this.audioContext?.state === 'running';

@@ -113,6 +113,13 @@ export const authOptions: NextAuthOptions = {
           };
       }
 
+      // Don't re-attempt refresh if it has already failed this session — the caller
+      // (authFetch) will surface the banner and the user must sign in again to clear
+      // the poisoned cookie via signOut().
+      if (token.error === "RefreshAccessTokenError") {
+        return token;
+      }
+
       // Return previous token if the access token has not expired yet (with 5-minute buffer)
       // Refresh 5 minutes before actual expiry to prevent race conditions during API calls
       if (Date.now() < (token.accessTokenExpires as number) - 5 * 60 * 1000) {

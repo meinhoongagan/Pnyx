@@ -60,6 +60,24 @@ def _get_manager() -> RecallManager:
     return _recall_manager
 
 
+async def _require_meeting_access(meeting_id: str, user: User) -> None:
+    """Owner-only access: a user may act only on their OWN meetings.
+
+    Deliberately a direct ownership check, not RBAC/sharing (deferred for now).
+    Bot endpoints are meeting-scoped; without this any authenticated user could
+    invite/remove a bot on, or read bot status of, any meeting_id (IDOR).
+
+    If the meeting row does not exist yet we allow it through: an invite legitimately
+    creates the meeting (owned by this user) inside spawn_bot, and remove/status on a
+    nonexistent meeting are already no-ops. There is no other user's data to protect
+    until the row exists — so we only ever block when the meeting EXISTS and is owned
+    by someone else.
+    """
+    meeting = await _get_manager().db.get_meeting(meeting_id)
+    if meeting and meeting.get("owner_id") != user.email:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+
 # ------------------------------------------------------------------
 # Bot lifecycle endpoints (authenticated via Depends)
 # ------------------------------------------------------------------
@@ -75,6 +93,7 @@ async def invite_bot(
     current_user: User = Depends(get_current_user),
 ):
     """Spawn a Recall.ai bot into a meeting."""
+    await _require_meeting_access(meeting_id, current_user)
     manager = _get_manager()
     result = await manager.spawn_bot(
         meeting_id=meeting_id,
@@ -107,6 +126,7 @@ async def remove_bot(
     current_user: User = Depends(get_current_user),
 ):
     """Remove the active bot from a meeting."""
+    await _require_meeting_access(meeting_id, current_user)
     manager = _get_manager()
     result = await manager.remove_bot(meeting_id)
 
@@ -122,6 +142,7 @@ async def bot_status(
     current_user: User = Depends(get_current_user),
 ):
     """Get current bot status for a meeting."""
+    await _require_meeting_access(meeting_id, current_user)
     manager = _get_manager()
     status = await manager.get_bot_status(meeting_id)
 

@@ -11,8 +11,8 @@ except (ImportError, ValueError):
 class ChatRequest(BaseModel):
     meeting_id: str
     question: str
-    model: str
-    model_name: str
+    model: Optional[str] = None
+    model_name: Optional[str] = None
     context_text: Optional[str] = None
     context_entries: Optional[List[Dict[str, object]]] = None
     allowed_meeting_ids: Optional[List[str]] = None  # Scoped search

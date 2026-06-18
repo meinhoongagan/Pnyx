@@ -75,6 +75,14 @@ credit_mgr = CreditManager(db)
 # Credit cost per audio chunk (~0.3 credits/second, chunks are ~3s)
 CREDIT_COST_PER_CHUNK = int(os.getenv("CREDIT_COST_PER_CHUNK", "1"))
 
+# Upload-recording guardrails (import-recording feature)
+_MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "500"))
+_MAX_UPLOAD_BYTES = _MAX_UPLOAD_MB * 1024 * 1024
+_ALLOWED_UPLOAD_EXTENSIONS = {
+    ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".webm",
+    ".mp4", ".mov", ".mkv", ".avi", ".m4v", ".wma", ".amr", ".3gp",
+}
+
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
@@ -1103,6 +1111,7 @@ async def websocket_streaming_audio(
 
     # Audio recorder setup
     audio_recorder = None
+    recorder_key = active_meeting_id  # used by transcription error paths even when recording is off
     enable_recording = os.getenv("ENABLE_AUDIO_RECORDING", "true").lower() == "true"
 
     logger.info(
@@ -1123,7 +1132,6 @@ async def websocket_streaming_audio(
                     encryption_status_error,
                 )
 
-            recorder_key = active_meeting_id
             logger.info(
                 f"[Streaming] Attempting to start recorder for key: {recorder_key}"
             )
@@ -1147,195 +1155,195 @@ async def websocket_streaming_audio(
                 f"[Streaming] Failed to start audio recorder: {e}", exc_info=True
             )
 
-        if not is_resume:
-            # ── Transcription provider selection ─────────────────────────
-            transcription_provider = (
-                os.getenv("TRANSCRIPTION_PROVIDER", "groq").lower().strip()
+    if not is_resume:
+        # ── Transcription provider selection ─────────────────────────
+        transcription_provider = (
+            os.getenv("TRANSCRIPTION_PROVIDER", "groq").lower().strip()
+        )
+
+        transcription_client = None
+
+        if transcription_provider == "elevenlabs":
+            elevenlabs_api_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
+            if not elevenlabs_api_key:
+                logger.warning(
+                    f"[Streaming] No ElevenLabs API key found in env for user: {user_email}"
+                )
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "code": "ELEVENLABS_KEY_REQUIRED",
+                        "message": "ElevenLabs API key required. Set ELEVENLABS_API_KEY in environment.",
+                    }
+                )
+                try:
+                    await stop_recorder(recorder_key)
+                except Exception:
+                    pass
+                await websocket.close()
+                return
+
+            elevenlabs_mode = os.getenv("ELEVENLABS_MODE", "batch").lower().strip()
+            el_client = ElevenLabsTranscriptionClient(
+                api_key=elevenlabs_api_key, mode=elevenlabs_mode
             )
 
-            transcription_client = None
+            # Resolve a Groq key so ElevenLabs can transparently fall back to
+            # Groq if it 401s (exhausted key) / rate-limits / times out
+            # mid-meeting. If no Groq key is available we keep bare EL
+            # (previous behavior).
+            fb_groq_key = (
+                (await db.get_api_key("groq", user_email=user_email))
+                if user_email
+                else ""
+            ) or os.getenv("GROQ_API_KEY", "")
+            fb_groq_key = (fb_groq_key or "").strip()
 
-            if transcription_provider == "elevenlabs":
-                elevenlabs_api_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
-                if not elevenlabs_api_key:
-                    logger.warning(
-                        f"[Streaming] No ElevenLabs API key found in env for user: {user_email}"
-                    )
-                    await websocket.send_json(
-                        {
-                            "type": "error",
-                            "code": "ELEVENLABS_KEY_REQUIRED",
-                            "message": "ElevenLabs API key required. Set ELEVENLABS_API_KEY in environment.",
-                        }
-                    )
+            if fb_groq_key:
+                async def _notify_transcription_fallback(primary, used, reason):
                     try:
-                        await stop_recorder(recorder_key)
+                        await websocket.send_json(
+                            {
+                                "type": "transcription_fallback",
+                                "primary": primary,
+                                "active": used,
+                                "message": f"{primary} transcription unavailable — switched to {used}.",
+                            }
+                        )
                     except Exception:
                         pass
-                    await websocket.close()
-                    return
 
-                elevenlabs_mode = os.getenv("ELEVENLABS_MODE", "batch").lower().strip()
-                el_client = ElevenLabsTranscriptionClient(
-                    api_key=elevenlabs_api_key, mode=elevenlabs_mode
+                transcription_client = TranscriptionFallbackClient(
+                    primary=el_client,
+                    fallback=GroqTranscriptionClient(fb_groq_key),
+                    on_fallback=_notify_transcription_fallback,
+                )
+                logger.info(
+                    f"[Streaming] Using ElevenLabs Scribe v2 (mode={elevenlabs_mode}) "
+                    "with Groq fallback"
+                )
+            else:
+                transcription_client = el_client
+                logger.info(
+                    f"[Streaming] Using ElevenLabs Scribe v2 (mode={elevenlabs_mode}) "
+                    "(no Groq key — fallback disabled)"
+                )
+        else:
+            # Default: Groq Whisper
+            groq_api_key = (
+                (await db.get_api_key("groq", user_email=user_email))
+                if user_email
+                else ""
+            ) or os.getenv("GROQ_API_KEY", "")
+            groq_api_key = groq_api_key.strip()
+            if not groq_api_key:
+                logger.warning(
+                    f"[Streaming] No Groq API key resolved for user: {user_email}"
+                )
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "code": "GROQ_KEY_REQUIRED",
+                        "message": "Groq API key required. Add it in Settings → Personal Keys (or admin model settings).",
+                    }
+                )
+                try:
+                    await stop_recorder(recorder_key)
+                except Exception:
+                    pass
+                await websocket.close()
+                return
+
+            transcription_client = GroqTranscriptionClient(groq_api_key)
+            logger.info("[Streaming] Using Groq Whisper")
+
+        # Fetch meeting context for dynamic prompting
+        meeting_context = {}
+        if active_meeting_id:
+            try:
+                ai_context = await _build_ai_meeting_context(
+                    meeting_id=active_meeting_id,
+                    user_email=user_email,
+                    # We will read calendar_event_id from payload down below, but initially we don't have it since it comes in a websocket message after this setup. Wait! Actually we should read it from the URL or query params, but it runs on WS connection. We will process context updates dynamically instead.
+                )
+                meeting_context = {
+                    "title": ai_context.title,
+                    "description": ai_context.description,
+                }
+                ai_engine = AIParticipantEngine(
+                    db=db,
+                    user_email=user_email,
+                    meeting_context=ai_context,
+                )
+                await ai_engine.load_runtime_config()
+                # Recovery: restore previous AI host state only for an actual resumed session.
+                state_restored = False
+                if is_resume:
+                    state_restored = await ai_engine.load_host_state(session_id)
+                policy_source = await _apply_host_skill_precedence(
+                    ai_engine,
+                    user_email=user_email,
+                    meeting_id=active_meeting_id,
                 )
 
-                # Resolve a Groq key so ElevenLabs can transparently fall back to
-                # Groq if it 401s (exhausted key) / rate-limits / times out
-                # mid-meeting. If no Groq key is available we keep bare EL
-                # (previous behavior).
-                fb_groq_key = (
-                    (await db.get_api_key("groq", user_email=user_email))
-                    if user_email
-                    else ""
-                ) or os.getenv("GROQ_API_KEY", "")
-                fb_groq_key = (fb_groq_key or "").strip()
+                # Compile BehaviorSpec from the applied skill (async)
+                await ai_engine.compile_pending_behavior()
 
-                if fb_groq_key:
-                    async def _notify_transcription_fallback(primary, used, reason):
-                        try:
-                            await websocket.send_json(
-                                {
-                                    "type": "transcription_fallback",
-                                    "primary": primary,
-                                    "active": used,
-                                    "message": f"{primary} transcription unavailable — switched to {used}.",
-                                }
-                            )
-                        except Exception:
-                            pass
+                session_ai_participants[session_id] = ai_engine
 
-                    transcription_client = TranscriptionFallbackClient(
-                        primary=el_client,
-                        fallback=GroqTranscriptionClient(fb_groq_key),
-                        on_fallback=_notify_transcription_fallback,
-                    )
-                    logger.info(
-                        f"[Streaming] Using ElevenLabs Scribe v2 (mode={elevenlabs_mode}) "
-                        "with Groq fallback"
-                    )
-                else:
-                    transcription_client = el_client
-                    logger.info(
-                        f"[Streaming] Using ElevenLabs Scribe v2 (mode={elevenlabs_mode}) "
-                        "(no Groq key — fallback disabled)"
-                    )
-            else:
-                # Default: Groq Whisper
-                groq_api_key = (
-                    (await db.get_api_key("groq", user_email=user_email))
-                    if user_email
-                    else ""
-                ) or os.getenv("GROQ_API_KEY", "")
-                groq_api_key = groq_api_key.strip()
-                if not groq_api_key:
-                    logger.warning(
-                        f"[Streaming] No Groq API key resolved for user: {user_email}"
-                    )
-                    await websocket.send_json(
-                        {
-                            "type": "error",
-                            "code": "GROQ_KEY_REQUIRED",
-                            "message": "Groq API key required. Add it in Settings → Personal Keys (or admin model settings).",
-                        }
-                    )
+                # Push initial state to client if restored
+                if state_restored:
+                    initial_state = ai_engine.get_host_state_snapshot()
+                    if initial_state:
+                        await websocket.send_json({
+                            "type": "ai_host_state_delta",
+                            "state": initial_state,
+                            "timestamp": datetime.utcnow().isoformat(),
+                        })
+
+                # Send behavior spec sync to frontend
+                behavior_payload = ai_engine.get_behavior_sync_payload()
+                if behavior_payload:
                     try:
-                        await stop_recorder(recorder_key)
+                        await websocket.send_json({
+                            "type": "behavior_spec_sync",
+                            "payload": behavior_payload,
+                        })
                     except Exception:
-                        pass
-                    await websocket.close()
-                    return
+                        pass  # Non-critical
 
-                transcription_client = GroqTranscriptionClient(groq_api_key)
-                logger.info("[Streaming] Using Groq Whisper")
+                logger.info(
+                    "[AIParticipant] Engine initialized session=%s meeting=%s restored=%s enabled=%s model=%s interval=%ss min_window_chars=%s verbose_logs=%s decision_logs=%s goal=%s agenda_chars=%s participants=%s host_policy_source=%s",
+                    session_id,
+                    active_meeting_id,
+                    state_restored,
+                    ai_engine.enabled,
+                    ai_engine.model_name,
+                    ai_engine.analysis_interval_seconds,
+                    ai_engine.min_chars_before_analysis,
+                    ai_engine.verbose_logs,
+                    ai_engine.evaluator.decision_logs,
+                    bool(ai_context.goal),
+                    len(ai_context.agenda_text or ""),
+                    len(ai_context.participant_names or []),
+                    policy_source,
+                )
+            except Exception as e:
+                logger.warning(f"[Streaming] Failed to fetch meeting context: {e}")
 
-            # Fetch meeting context for dynamic prompting
-            meeting_context = {}
-            if active_meeting_id:
-                try:
-                    ai_context = await _build_ai_meeting_context(
-                        meeting_id=active_meeting_id,
-                        user_email=user_email,
-                        # We will read calendar_event_id from payload down below, but initially we don't have it since it comes in a websocket message after this setup. Wait! Actually we should read it from the URL or query params, but it runs on WS connection. We will process context updates dynamically instead.
-                    )
-                    meeting_context = {
-                        "title": ai_context.title,
-                        "description": ai_context.description,
-                    }
-                    ai_engine = AIParticipantEngine(
-                        db=db,
-                        user_email=user_email,
-                        meeting_context=ai_context,
-                    )
-                    await ai_engine.load_runtime_config()
-                    # Recovery: restore previous AI host state only for an actual resumed session.
-                    state_restored = False
-                    if is_resume:
-                        state_restored = await ai_engine.load_host_state(session_id)
-                    policy_source = await _apply_host_skill_precedence(
-                        ai_engine,
-                        user_email=user_email,
-                        meeting_id=active_meeting_id,
-                    )
+        manager = StreamingTranscriptionManager(
+            transcription_client, meeting_context=meeting_context
+        )
+        
+        # Increase window size for ElevenLabs (it needs more context than Groq)
+        if transcription_provider == "elevenlabs":
+            logger.info("[Streaming] Increasing minimum window to 10s for ElevenLabs Scribe v2")
+            manager.buffer.reconfigure(window_duration_ms=10000, slide_duration_ms=3000)
 
-                    # Compile BehaviorSpec from the applied skill (async)
-                    await ai_engine.compile_pending_behavior()
-
-                    session_ai_participants[session_id] = ai_engine
-
-                    # Push initial state to client if restored
-                    if state_restored:
-                        initial_state = ai_engine.get_host_state_snapshot()
-                        if initial_state:
-                            await websocket.send_json({
-                                "type": "ai_host_state_delta",
-                                "state": initial_state,
-                                "timestamp": datetime.utcnow().isoformat(),
-                            })
-
-                    # Send behavior spec sync to frontend
-                    behavior_payload = ai_engine.get_behavior_sync_payload()
-                    if behavior_payload:
-                        try:
-                            await websocket.send_json({
-                                "type": "behavior_spec_sync",
-                                "payload": behavior_payload,
-                            })
-                        except Exception:
-                            pass  # Non-critical
-
-                    logger.info(
-                        "[AIParticipant] Engine initialized session=%s meeting=%s restored=%s enabled=%s model=%s interval=%ss min_window_chars=%s verbose_logs=%s decision_logs=%s goal=%s agenda_chars=%s participants=%s host_policy_source=%s",
-                        session_id,
-                        active_meeting_id,
-                        state_restored,
-                        ai_engine.enabled,
-                        ai_engine.model_name,
-                        ai_engine.analysis_interval_seconds,
-                        ai_engine.min_chars_before_analysis,
-                        ai_engine.verbose_logs,
-                        ai_engine.evaluator.decision_logs,
-                        bool(ai_context.goal),
-                        len(ai_context.agenda_text or ""),
-                        len(ai_context.participant_names or []),
-                        policy_source,
-                    )
-                except Exception as e:
-                    logger.warning(f"[Streaming] Failed to fetch meeting context: {e}")
-
-            manager = StreamingTranscriptionManager(
-                transcription_client, meeting_context=meeting_context
-            )
-            
-            # Increase window size for ElevenLabs (it needs more context than Groq)
-            if transcription_provider == "elevenlabs":
-                logger.info("[Streaming] Increasing minimum window to 10s for ElevenLabs Scribe v2")
-                manager.buffer.reconfigure(window_duration_ms=10000, slide_duration_ms=3000)
-
-            streaming_managers[session_id] = manager
-            logger.info(
-                f"[Streaming] ✅ Session {session_id} started (provider={transcription_provider})"
-            )
+        streaming_managers[session_id] = manager
+        logger.info(
+            f"[Streaming] ✅ Session {session_id} started (provider={transcription_provider})"
+        )
 
     if ai_engine is None and active_meeting_id:
         try:
@@ -2554,6 +2562,19 @@ async def upload_meeting_recording(
     meeting_id = str(uuid.uuid4())
     meeting_title = title or file.filename or "Untitled Import"
 
+    # Validate the file type BEFORE creating any DB row, so rejected uploads
+    # don't leave orphan meetings. Only audio/video recordings are accepted.
+    original_filename = file.filename or "uploaded_file"
+    file_ext = (os.path.splitext(original_filename)[1] or "").lower()
+    if file_ext not in _ALLOWED_UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Unsupported file type. Allowed: "
+                + ", ".join(sorted(_ALLOWED_UPLOAD_EXTENSIONS))
+            ),
+        )
+
     # 1. Create meeting entry in DB
     await db.save_meeting(
         meeting_id=meeting_id,
@@ -2562,18 +2583,31 @@ async def upload_meeting_recording(
         workspace_id="default",
     )
 
-    # 2. Save file temporarily for upload
-    original_filename = file.filename or "uploaded_file"
-    file_ext = os.path.splitext(original_filename)[1]
-    if not file_ext:
-        file_ext = ".bin"
-
+    # 2. Save file temporarily for upload, enforcing a hard size cap while
+    # streaming so a huge upload can't fill the disk (DoS).
     # Create a temp file in /tmp (or system temp)
     with tempfile.NamedTemporaryFile(delete=False, suffix=file_ext) as tmp:
         temp_path = Path(tmp.name)
-        async with aiofiles.open(temp_path, "wb") as out_file:
-            while content := await file.read(1024 * 1024):
-                await out_file.write(content)
+        bytes_written = 0
+        try:
+            async with aiofiles.open(temp_path, "wb") as out_file:
+                while content := await file.read(1024 * 1024):
+                    bytes_written += len(content)
+                    if bytes_written > _MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"File exceeds the maximum allowed size of {_MAX_UPLOAD_MB} MB",
+                        )
+                    await out_file.write(content)
+        except HTTPException:
+            # Clean up the partial temp file and the orphan meeting row.
+            if temp_path.exists():
+                os.unlink(temp_path)
+            try:
+                await db.delete_meeting(meeting_id)
+            except Exception as cleanup_err:
+                logger.warning("Failed to delete meeting after oversize upload: %s", cleanup_err)
+            raise
 
     # 3. Upload to Storage (GCP/Local)
     destination_path = f"{meeting_id}/original{file_ext}"
