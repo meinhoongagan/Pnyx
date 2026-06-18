@@ -73,16 +73,17 @@ struct DetectorState {
     pre_existing: HashSet<String>,
 }
 
+/// Must be called from the main thread — macOS rejects permission dialogs from background threads.
+pub fn ensure_screen_recording_permission() {
+    unsafe {
+        if !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess();
+        }
+    }
+}
+
 pub fn start_meeting_detection(handle: AppHandle) {
     std::thread::spawn(move || {
-        // Request Screen Recording so kCGWindowName is not redacted.
-        // This shows a one-time system dialog; subsequent launches are silent.
-        unsafe {
-            if !CGPreflightScreenCaptureAccess() {
-                CGRequestScreenCaptureAccess();
-            }
-        }
-
         // Seed pre-existing apps so we don't fire for apps already open at launch.
         let pre_existing = snapshot_running_bundle_ids();
 

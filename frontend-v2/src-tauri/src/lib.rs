@@ -52,6 +52,11 @@ pub fn run() {
 
       tray::setup_tray(app.handle())?;
 
+      // Request Screen Recording permission on the main thread (required by macOS).
+      // This shows the one-time system dialog; subsequent launches are silent no-ops.
+      #[cfg(target_os = "macos")]
+      meeting_detector::ensure_screen_recording_permission();
+
       // Start background meeting detection (NSWorkspace + CGWindowList).
       #[cfg(target_os = "macos")]
       meeting_detector::start_meeting_detection(app.handle().clone());
