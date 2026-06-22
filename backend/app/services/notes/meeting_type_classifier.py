@@ -1,24 +1,27 @@
 """
 Meeting type classifier — fast LLM call that runs before synthesis.
 
-Uses 7 broad categories. High-confidence classification routes to the
-right note structure. Low confidence (< 0.75) falls back to "general".
+Returns ClassificationResult with meeting_type, subtype, and confidence.
+Falls back to general/none if confidence < CONFIDENCE_THRESHOLD or on any error.
+
+Classification is a single LLM call that detects type AND subtype together,
+with keyword hints baked into the prompt as fast pre-filter context.
 """
 import json
 import logging
 import re
 from typing import Callable, List
 
-from .models import TopicSegment
+from .models import ClassificationResult, MeetingSubtype, MeetingType, TopicSegment
 
 logger = logging.getLogger(__name__)
 
 CONFIDENCE_THRESHOLD = 0.70
 
-MEETING_TYPES = {
+_MEETING_TYPE_DESCRIPTIONS = {
     "planning": (
         "OKR planning, quarterly/annual goal-setting, sprint planning, roadmap planning, "
-        "backlog grooming, capacity planning — any meeting where work or goals are being defined"
+        "backlog grooming — any meeting where work or goals are being defined"
     ),
     "status_review": (
         "Project status update, progress check-in, sprint review, milestone review — "
@@ -46,11 +49,48 @@ MEETING_TYPES = {
     ),
 }
 
-_CLASSIFIER_PROMPT = """\
-Classify this meeting into exactly ONE category.
+# Valid subtypes per type (controls validation, not prompt generation)
+_TYPE_SUBTYPES: dict = {
+    "planning":            ["okr", "sprint", "roadmap"],
+    "customer":            ["discovery", "sales"],
+    "people":              ["one_on_one", "hiring", "retrospective"],
+    "status_review":       ["none"],
+    "strategy_decision":   ["none"],
+    "incident_postmortem": ["none"],
+    "general":             ["none"],
+}
 
-CATEGORIES:
+_TYPE_MAP  = {t.value: t for t in MeetingType}
+_SUB_MAP   = {s.value: s for s in MeetingSubtype}
+
+_CLASSIFIER_PROMPT = """\
+Classify this meeting into exactly ONE type and ONE subtype.
+
+MEETING TYPES:
 {type_list}
+
+SUBTYPE OPTIONS (only for types that have them):
+  planning subtypes  : okr, sprint, roadmap
+  customer subtypes  : discovery, sales
+  people subtypes    : one_on_one, hiring, retrospective
+  all other types    → subtype = "none"
+
+KEYWORD SIGNALS (use as hints, not absolute rules):
+  planning           → objective, okr, goal, target, quarter, roadmap, milestone, sprint, capacity, backlog
+  status_review      → progress, blocked, eta, delivered, timeline, on track, at risk
+  strategy_decision  → strategy, tradeoff, build vs buy, architecture, make-or-buy, prioritization
+  customer           → pain point, workflow, interview, feedback, demo, deal, pipeline, prospect, client
+  people             → 1:1, performance, career, hiring, candidate, retro, retrospective, review
+  incident_postmortem→ outage, incident, downtime, root cause, severity, postmortem, TTD, TTM
+
+  subtype okr          → quarterly, annual, objective, key result, OKR, KR
+  subtype sprint       → sprint, velocity, story points, capacity
+  subtype roadmap      → milestone, theme, H1, H2, epics, quarters
+  subtype discovery    → user interview, customer discovery, pain points, user research
+  subtype sales        → demo, deal, pipeline, pricing, procurement
+  subtype one_on_one   → 1:1, one-on-one, check-in, career
+  subtype hiring       → candidate, offer, hiring, interview debrief
+  subtype retrospective→ retro, what went well, what to improve
 
 TRANSCRIPT (first ~1500 chars):
 \"\"\"
@@ -59,11 +99,12 @@ TRANSCRIPT (first ~1500 chars):
 
 TOPICS DISCUSSED: {topics}
 
-Pick the category that best matches the PRIMARY purpose.
-If ambiguous, pick "general" — do not guess.
+Pick the BEST matching type and subtype for the PRIMARY purpose.
+If the type is status_review, strategy_decision, incident_postmortem, or general → set subtype = "none".
+If ambiguous → use "general" with subtype "none" and confidence ≤ 0.65.
 
-Return ONLY:
-{{"meeting_type": "<category key>", "confidence": <0.0-1.0>}}
+Return ONLY valid JSON, no prose:
+{{"meeting_type": "<type>", "subtype": "<subtype>", "confidence": <0.0-1.0>}}
 """
 
 
@@ -71,17 +112,18 @@ async def classify_meeting_type(
     transcript: str,
     topic_segments: List[TopicSegment],
     llm_fast_fn: Callable,
-) -> str:
+) -> ClassificationResult:
     """
-    Returns one of the 7 MEETING_TYPES keys.
-    Falls back to "general" if confidence < CONFIDENCE_THRESHOLD or on any error.
+    Classify meeting type and subtype.
+
+    Returns ClassificationResult. Falls back to general/none on low confidence or error.
     """
     excerpt = transcript[:1500].strip()
     if not excerpt:
-        return "general"
+        return ClassificationResult.general()
 
     topics = ", ".join(s.topic for s in topic_segments) if topic_segments else "unknown"
-    type_list = "\n".join(f'  "{k}": {v}' for k, v in MEETING_TYPES.items())
+    type_list = "\n".join(f'  "{k}": {v}' for k, v in _MEETING_TYPE_DESCRIPTIONS.items())
 
     prompt = _CLASSIFIER_PROMPT.format(
         type_list=type_list,
@@ -96,23 +138,36 @@ async def classify_meeting_type(
         raw = re.sub(r"\s*```$", "", raw)
         data = json.loads(raw)
 
-        meeting_type = data.get("meeting_type", "general")
-        confidence = float(data.get("confidence", 0.0))
+        type_str    = str(data.get("meeting_type", "general")).strip()
+        subtype_str = str(data.get("subtype", "none")).strip()
+        confidence  = float(data.get("confidence", 0.0))
 
-        if meeting_type not in MEETING_TYPES:
-            logger.warning("[Classifier] Unknown type '%s' → general", meeting_type)
-            return "general"
+        if type_str not in _TYPE_MAP:
+            logger.warning("[Classifier] Unknown type '%s' → general", type_str)
+            return ClassificationResult.general()
 
         if confidence < CONFIDENCE_THRESHOLD:
             logger.info(
-                "[Classifier] Low confidence %.2f for '%s' → general",
-                confidence, meeting_type,
+                "[Classifier] Low confidence %.2f for '%s' → general", confidence, type_str,
             )
-            return "general"
+            return ClassificationResult.general()
 
-        logger.info("[Classifier] Detected: %s (confidence=%.2f)", meeting_type, confidence)
-        return meeting_type
+        # Enforce valid subtype for this type
+        valid = _TYPE_SUBTYPES.get(type_str, ["none"])
+        if subtype_str not in valid:
+            subtype_str = "none"
+
+        result = ClassificationResult(
+            meeting_type=_TYPE_MAP[type_str],
+            subtype=_SUB_MAP.get(subtype_str, MeetingSubtype.NONE),
+            confidence=confidence,
+        )
+        logger.info(
+            "[Classifier] Detected: %s / %s (confidence=%.2f)",
+            type_str, subtype_str, confidence,
+        )
+        return result
 
     except Exception as exc:
         logger.warning("[Classifier] Failed: %s → general", exc)
-        return "general"
+        return ClassificationResult.general()

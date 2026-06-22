@@ -7,8 +7,10 @@ Routing logic:
   Path A: AI participant was active → loader.load_from_ai_participant() returns facts
   Path B: No AI participant (or insufficient data) → segmenter + extractor builds facts
 Both paths converge at:
-  1. meeting_type_classifier → detect what kind of meeting this is
-  2. synthesizer.synthesize_notes → produce final notes
+  1. meeting_type_classifier → detect type + subtype → ClassificationResult
+  2. structure_registry     → look up NoteStructure for this archetype
+  3. persona_registry       → look up writing persona for this archetype
+  4. synthesizer            → produce final notes with structure + persona + density
 """
 import logging
 from typing import Any, Callable, Dict, List, Optional
@@ -16,8 +18,10 @@ from typing import Any, Callable, Dict, List, Optional
 from .extractor import run_extraction_passes
 from .loader import load_from_ai_participant
 from .meeting_type_classifier import classify_meeting_type
-from .models import EnrichedStructuredFacts
+from .models import ClassificationResult, DensityMode, EnrichedStructuredFacts
+from .persona_registry import get_persona
 from .segmenter import segment_transcript_by_topic
+from .structure_registry import get_structure
 from .synthesizer import synthesize_notes
 
 logger = logging.getLogger(__name__)
@@ -61,15 +65,29 @@ async def generate_notes_from_facts(
         )
         return None
 
-    # ── Meeting type detection (only for auto template, not user-defined) ─────
-    meeting_type: Optional[str] = None
+    # ── Meeting type + subtype detection ─────────────────────────────────────
+    classification: Optional[ClassificationResult] = None
+    structure = None
+    persona = ""
+    density = DensityMode.DENSE  # default; future: allow caller to pass this
+
     if not user_template and template_id == "auto":
-        meeting_type = await classify_meeting_type(
+        classification = await classify_meeting_type(
             transcript=transcript,
             topic_segments=facts.topic_segments,
             llm_fast_fn=llm_fast_fn,
         )
-        logger.info("[NotesPipeline] Detected meeting type: %s", meeting_type)
+        logger.info(
+            "[NotesPipeline] Detected: %s / %s (confidence=%.2f)",
+            classification.type_key, classification.subtype_key, classification.confidence,
+        )
+
+        structure = get_structure(classification.meeting_type, classification.subtype)
+        persona   = get_persona(classification.meeting_type, classification.subtype)
+        logger.info(
+            "[NotesPipeline] Persona=%s | Structure=%d sections",
+            persona, len(structure.sections),
+        )
 
     # ── Synthesis ─────────────────────────────────────────────────────────────
     result = await synthesize_notes(
@@ -79,13 +97,19 @@ async def generate_notes_from_facts(
         calendar_lines=calendar_lines,
         llm_generate_fn=llm_notes_fn,
         user_template=user_template,
-        meeting_type=meeting_type,
+        classification=classification,
+        structure=structure,
+        persona=persona,
+        density=density,
     )
 
     if result:
         logger.info(
-            "[NotesPipeline] Done: source=%s template=%s type=%s len=%d",
-            facts.source, template_id, meeting_type or "n/a", len(result),
+            "[NotesPipeline] Done: source=%s template=%s type=%s/%s len=%d",
+            facts.source, template_id,
+            classification.type_key if classification else "n/a",
+            classification.subtype_key if classification else "n/a",
+            len(result),
         )
     else:
         logger.warning("[NotesPipeline] synthesize_notes returned None")

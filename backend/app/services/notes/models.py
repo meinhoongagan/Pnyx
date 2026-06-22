@@ -6,7 +6,72 @@ produce EnrichedStructuredFacts. The synthesizer only sees this struct —
 never raw transcript during the writing step.
 """
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import List, Optional
+
+
+# ── Classification types ──────────────────────────────────────────────────────
+
+class MeetingType(Enum):
+    PLANNING = "planning"
+    STATUS_REVIEW = "status_review"
+    STRATEGY_DECISION = "strategy_decision"
+    CUSTOMER = "customer"
+    PEOPLE = "people"
+    INCIDENT_POSTMORTEM = "incident_postmortem"
+    GENERAL = "general"
+
+
+class MeetingSubtype(Enum):
+    # planning
+    OKR = "okr"
+    SPRINT = "sprint"
+    ROADMAP = "roadmap"
+    # customer
+    DISCOVERY = "discovery"
+    SALES = "sales"
+    # people
+    ONE_ON_ONE = "one_on_one"
+    HIRING = "hiring"
+    RETROSPECTIVE = "retrospective"
+    # sentinel — type has no subtypes
+    NONE = "none"
+
+
+class DensityMode(Enum):
+    DENSE = "dense"
+    BALANCED = "balanced"
+    NARRATIVE = "narrative"
+
+
+@dataclass
+class ClassificationResult:
+    meeting_type: MeetingType = MeetingType.GENERAL
+    subtype: MeetingSubtype = MeetingSubtype.NONE
+    confidence: float = 0.0
+
+    @property
+    def type_key(self) -> str:
+        return self.meeting_type.value
+
+    @property
+    def subtype_key(self) -> str:
+        return self.subtype.value
+
+    def to_meta(self) -> dict:
+        return {
+            "meeting_type": self.type_key,
+            "subtype": self.subtype_key,
+            "confidence": round(self.confidence, 3),
+        }
+
+    @staticmethod
+    def general() -> "ClassificationResult":
+        return ClassificationResult(
+            meeting_type=MeetingType.GENERAL,
+            subtype=MeetingSubtype.NONE,
+            confidence=0.0,
+        )
 
 
 @dataclass

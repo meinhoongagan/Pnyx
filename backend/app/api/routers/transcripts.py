@@ -1473,9 +1473,11 @@ async def generate_notes_with_gemini_background(
                 _pr = json.loads(all_json_data[0])
                 if isinstance(_pr, dict) and _pr.get("markdown"):
                     _pipeline_markdown = _pr["markdown"]
-                    # Also carry detected type into final_result for storage
+                    # Carry classification metadata into final_result for storage
                     if _pr.get("_detected_type"):
                         final_result["_detected_type"] = _pr["_detected_type"]
+                    if _pr.get("_meta"):
+                        final_result["_meta"] = _pr["_meta"]
             except Exception:
                 pass
         final_result["MeetingName"] = ""

@@ -15,6 +15,8 @@ import re
 from typing import Any, Dict, List, Optional
 
 from .models import (
+    ClassificationResult,
+    DensityMode,
     EnrichedAction,
     EnrichedDecision,
     EnrichedDiscussion,
@@ -22,6 +24,7 @@ from .models import (
     EnrichedRisk,
     EnrichedStructuredFacts,
     KeyMetric,
+    MeetingSubtype,
 )
 
 logger = logging.getLogger(__name__)
@@ -224,19 +227,59 @@ IMPORTANT RULES:
 """
 
 
+_DENSITY_DESCRIPTIONS = {
+    DensityMode.DENSE: (
+        "Use DENSE style (default): short bullets, high information density, minimal prose. "
+        "Every bullet must contain a fact, number, decision, or owner. "
+        "No filler. No transitional sentences. Max 2 sentences per section intro."
+    ),
+    DensityMode.BALANCED: (
+        "Use BALANCED style: clear sections with a mix of bullets and brief prose. "
+        "Context sections can be 2-3 sentences. Use bullets for lists and actions."
+    ),
+    DensityMode.NARRATIVE: (
+        "Use NARRATIVE style: readable prose paragraphs. "
+        "Suitable for someone who wasn't in the meeting. Still use markdown headers."
+    ),
+}
+
+
 def _build_synthesis_prompt(
     facts: EnrichedStructuredFacts,
     template_schema: str,
     calendar_lines: List[str],
     transcript_tail: str,
     user_template: Optional[str] = None,
+    classification: Optional[ClassificationResult] = None,
+    persona_description: str = "",
+    density: DensityMode = DensityMode.DENSE,
+    # legacy compat
     meeting_type: Optional[str] = None,
 ) -> str:
     """Build the full synthesis prompt."""
     parts = [_SYNTHESIS_HEADER]
 
-    if meeting_type:
-        parts.append(f"=== MEETING TYPE ===\nThis is a **{meeting_type}** meeting. Use the structure defined for this type below.")
+    if persona_description:
+        parts.append(f"=== WRITING PERSONA (tone and phrasing only) ===\n{persona_description}")
+
+    parts.append(f"=== DENSITY ===\n{_DENSITY_DESCRIPTIONS[density]}")
+
+    if classification:
+        sub = (
+            f" / {classification.subtype_key}"
+            if classification.subtype != MeetingSubtype.NONE
+            else ""
+        )
+        parts.append(
+            f"=== MEETING TYPE ===\n"
+            f"This is a **{classification.type_key}{sub}** meeting. "
+            f"Use the structure defined for this type below."
+        )
+    elif meeting_type:
+        parts.append(
+            f"=== MEETING TYPE ===\n"
+            f"This is a **{meeting_type}** meeting. Use the structure defined for this type below."
+        )
 
     facts_block = _build_facts_block(facts)
     if facts_block:
@@ -278,6 +321,11 @@ async def synthesize_notes(
     calendar_lines: List[str],
     llm_generate_fn,
     user_template: Optional[str] = None,
+    classification: Optional[ClassificationResult] = None,
+    structure=None,          # Optional[NoteStructure] — avoid circular import with string hint
+    persona: str = "",
+    density: DensityMode = DensityMode.DENSE,
+    # legacy compat
     meeting_type: Optional[str] = None,
 ) -> Optional[str]:
     """
@@ -290,11 +338,25 @@ async def synthesize_notes(
         calendar_lines:   calendar context lines (from transcripts.py)
         llm_generate_fn:  async callable(prompt, json_mode=True) -> str
         user_template:    optional custom template text provided by the user
+        classification:   ClassificationResult from classifier (new path)
+        structure:        NoteStructure from structure_registry (new path)
+        persona:          persona name for writing style (new path)
+        density:          DensityMode controlling verbosity (new path)
 
     Returns:
         JSON string of notes, or None on failure.
     """
-    template_schema = _get_template_schema(template_id, meeting_type=meeting_type)
+    persona_desc = ""
+    if persona:
+        from .persona_registry import get_persona_description
+        persona_desc = get_persona_description(persona)
+
+    template_schema = _get_template_schema(
+        template_id,
+        classification=classification,
+        structure=structure,
+        meeting_type=meeting_type,
+    )
 
     prompt = _build_synthesis_prompt(
         facts=facts,
@@ -302,6 +364,9 @@ async def synthesize_notes(
         calendar_lines=calendar_lines,
         transcript_tail=transcript,
         user_template=user_template,
+        classification=classification,
+        persona_description=persona_desc,
+        density=density,
         meeting_type=meeting_type,
     )
 
@@ -328,22 +393,42 @@ async def synthesize_notes(
 
     json_str = raw[start:end + 1]
 
-    # Validate parseable and inject detected_type for observability
     try:
         parsed = json.loads(json_str)
         if not isinstance(parsed, dict):
             return None
-        # Stamp the detected meeting type so callers and logs can verify classification
-        if meeting_type:
+
+        # Stamp classification metadata (not shown in UI, stored for observability)
+        if classification:
+            from .persona_registry import get_persona
+            resolved_persona = persona or get_persona(
+                classification.meeting_type, classification.subtype
+            )
+            parsed["_meta"] = {
+                **classification.to_meta(),
+                "persona": resolved_persona,
+                "density": density.value,
+            }
+            # Keep _detected_type for backward compat with transcripts.py fast-path
+            parsed["_detected_type"] = classification.type_key
+        elif meeting_type:
             parsed["_detected_type"] = meeting_type
-            json_str = json.dumps(parsed)
+
+        json_str = json.dumps(parsed)
     except json.JSONDecodeError as e:
         logger.warning("[Synthesizer] JSON parse error: %s", e)
         return None
 
+    type_label = classification.type_key if classification else (meeting_type or "n/a")
+    subtype_label = (
+        f"/{classification.subtype_key}"
+        if classification and classification.subtype != MeetingSubtype.NONE
+        else ""
+    )
     logger.info(
-        "[Synthesizer] Done: template=%s detected_type=%s source=%s decisions=%d actions=%d",
-        template_id, meeting_type or "n/a", facts.source, len(facts.decisions), len(facts.actions),
+        "[Synthesizer] Done: template=%s type=%s%s persona=%s source=%s decisions=%d actions=%d",
+        template_id, type_label, subtype_label, persona or "n/a",
+        facts.source, len(facts.decisions), len(facts.actions),
     )
     return json_str
 
@@ -629,8 +714,26 @@ Use this exact markdown structure for a **{meeting_type}** meeting:
 
 # ── Template schemas ──────────────────────────────────────────────────────────
 
-def _get_template_schema(template_id: str, meeting_type: Optional[str] = None) -> str:
-    # When using auto template with a detected meeting type, use the specific structure
+def _get_template_schema(
+    template_id: str,
+    classification: Optional[ClassificationResult] = None,
+    structure=None,          # Optional[NoteStructure]
+    meeting_type: Optional[str] = None,
+) -> str:
+    # Primary path: auto + NoteStructure object from registry
+    if template_id == "auto" and structure is not None and classification is not None:
+        sub = (
+            f" / {classification.subtype_key}"
+            if classification.subtype != MeetingSubtype.NONE
+            else ""
+        )
+        return _AUTO_JSON_WRAPPER.format(
+            meeting_type=f"{classification.type_key.replace('_', ' ')}{sub}",
+            structure=structure.to_prompt_text(),
+            content_rules=_CONTENT_RULES,
+        )
+
+    # Legacy fallback: auto + string meeting_type (old classifier path)
     if template_id == "auto" and meeting_type and meeting_type in _AUTO_STRUCTURES:
         return _AUTO_JSON_WRAPPER.format(
             meeting_type=meeting_type.replace("_", " "),
