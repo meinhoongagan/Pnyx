@@ -33,6 +33,7 @@ try:
     from ...services.storage import StorageService
     from ...services.calendar.google_oauth import GoogleCalendarOAuthService
     from ...services.calendar.reminder_email import CalendarReminderEmailService
+    from ...services.notes.pipeline import generate_notes_from_facts
 except (ImportError, ValueError):
     from api.deps import get_current_user
     from schemas.user import User
@@ -56,6 +57,7 @@ except (ImportError, ValueError):
     from services.storage import StorageService
     from services.calendar.google_oauth import GoogleCalendarOAuthService
     from services.calendar.reminder_email import CalendarReminderEmailService
+    from services.notes.pipeline import generate_notes_from_facts
 
 try:
     from ...model_config import GEMINI_DEFAULT_MODEL
@@ -734,6 +736,7 @@ async def generate_notes_with_gemini_background(
     audio_mode: str = "auto",
     audio_url: str = "",
     max_audio_minutes: int = 120,
+    user_template: Optional[str] = None,
 ):
     """
     Background task to generate notes using Gemini.
@@ -842,6 +845,7 @@ async def generate_notes_with_gemini_background(
 
     ai_suggested_items: list = []
     ai_meeting_summary: str = ""
+    _ai_host_state_for_pipeline: dict = {}
 
     if not pinned_texts:
         try:
@@ -854,9 +858,17 @@ async def generate_notes_with_gemini_background(
                 meta = latest_session["metadata"]
                 if isinstance(meta, str) and meta.strip().startswith("{"):
                     meta = json.loads(meta)
-                ai_state = (
-                    meta.get("ai_host_state", {}) if isinstance(meta, dict) else {}
-                )
+                ai_state: dict = {}
+                if isinstance(meta, dict):
+                    state_path = meta.get("ai_host_state_path")
+                    if state_path:
+                        from app.services.document_storage import DocumentStorageService
+                        loaded = await DocumentStorageService.load_ai_host_state(state_path)
+                        ai_state = loaded or {}
+                    else:
+                        # Backward compat: inline blob (pre-migration sessions)
+                        ai_state = meta.get("ai_host_state") or {}
+                _ai_host_state_for_pipeline = ai_state
                 pinned_items = ai_state.get("pinned_items", [])
                 for item in pinned_items:
                     pinned_texts.append(
@@ -1301,6 +1313,43 @@ async def generate_notes_with_gemini_background(
         notes_provider = os.getenv("NOTES_SUMMARY_PROVIDER", "gemini").lower().strip()
         model_name = os.getenv("NOTES_SUMMARY_MODEL", GEMINI_DEFAULT_MODEL).strip()
 
+        # 1b. Try structured extraction + synthesis pipeline (quality upgrade).
+        #     Uses EnrichedStructuredFacts from AI participant (Path A) or batch
+        #     extraction passes (Path B). Falls back to existing flow if it fails.
+        notes_pipeline_enabled = os.getenv("NOTES_PIPELINE_ENABLED", "true").lower() == "true"
+        if notes_pipeline_enabled:
+            try:
+                async def _llm_fast(prompt: str) -> str:
+                    return await _llm_gateway.generate(
+                        task="notes_extract",
+                        prompt=prompt,
+                        user_email=user_email,
+                    )
+
+                async def _llm_notes(prompt: str, json_mode: bool = True) -> str:
+                    return await _llm_gateway.generate(
+                        task="notes",
+                        prompt=prompt,
+                        user_email=user_email,
+                        json_mode=json_mode,
+                    )
+
+                pipeline_json = await generate_notes_from_facts(
+                    transcript=full_transcript_text,
+                    template_id=template_id,
+                    calendar_lines=calendar_context_lines,
+                    ai_host_state=_ai_host_state_for_pipeline or None,
+                    llm_fast_fn=_llm_fast,
+                    llm_notes_fn=_llm_notes,
+                    user_template=user_template,
+                )
+                if pipeline_json:
+                    all_json_data = [pipeline_json]
+                    metadata["notes_prompt_version"] = "v3_pipeline"
+                    logger.info("[Notes] Pipeline succeeded for meeting %s", meeting_id)
+            except Exception as pipe_err:
+                logger.warning("[Notes] Pipeline failed for %s (%s) — falling back to legacy flow", meeting_id, pipe_err)
+
         # 2. Try multimodal generation first when audio context is allowed.
         notes_audio_enabled = (
             os.getenv("NOTES_AUDIO_ENABLED", "false").lower() == "true"
@@ -1415,6 +1464,20 @@ async def generate_notes_with_gemini_background(
 
         # 4. Get template-specific structure
         final_result = get_template_structure(template_id)
+
+        # If the pipeline already produced a markdown field, carry it through so
+        # generate_markdown_from_structure doesn't overwrite it with an empty skeleton.
+        _pipeline_markdown: str = ""
+        if metadata.get("notes_prompt_version") == "v3_pipeline" and len(all_json_data) == 1:
+            try:
+                _pr = json.loads(all_json_data[0])
+                if isinstance(_pr, dict) and _pr.get("markdown"):
+                    _pipeline_markdown = _pr["markdown"]
+                    # Also carry detected type into final_result for storage
+                    if _pr.get("_detected_type"):
+                        final_result["_detected_type"] = _pr["_detected_type"]
+            except Exception:
+                pass
         final_result["MeetingName"] = ""
         if "MeetingNotes" in final_result:
             final_result["MeetingNotes"]["meeting_name"] = ""
@@ -1519,8 +1582,13 @@ async def generate_notes_with_gemini_background(
         )
         final_result = _dedupe_summary_content(final_result)
 
-        # 6. Convert final_result to Markdown
-        markdown_output = generate_markdown_from_structure(final_result, template_id)
+        # 6. Convert final_result to Markdown.
+        # Pipeline path: already has markdown — use it directly instead of
+        # regenerating from the empty structured skeleton.
+        if _pipeline_markdown:
+            markdown_output = _pipeline_markdown
+        else:
+            markdown_output = generate_markdown_from_structure(final_result, template_id)
         final_result["markdown"] = markdown_output
 
         if not _summary_has_substantive_content(final_result):
@@ -2139,9 +2207,9 @@ async def save_transcript(
             async with db._get_connection() as conn:
                 await conn.execute(
                     """
-                    INSERT INTO summary_processes (meeting_id, status, start_time, end_time)
-                    VALUES ($1, 'finalizing_audio', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                    ON CONFLICT (meeting_id) DO UPDATE SET status = 'finalizing_audio'
+                    INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, start_time, end_time)
+                    VALUES ($1, 'finalizing_audio', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    ON CONFLICT (meeting_id) DO UPDATE SET status = 'finalizing_audio', updated_at = CURRENT_TIMESTAMP
                     """,
                     meeting_id
                 )
@@ -2347,6 +2415,7 @@ async def generate_detailed_notes(
             request.audio_mode,
             request.audio_url,
             request.max_audio_minutes,
+            getattr(request, "user_template", None),
         )
 
         return JSONResponse(
@@ -2380,7 +2449,7 @@ async def generate_notes_for_meeting(
 
     try:
         actual_meeting_id = meeting_id
-        template_id = "standard_meeting"
+        template_id = "auto"
         custom_context = ""
         use_audio_context = os.getenv("NOTES_AUDIO_ENABLED", "false").lower() == "true"
         audio_mode = os.getenv("NOTES_AUDIO_DEFAULT_MODE", "auto")
@@ -2437,6 +2506,7 @@ async def generate_notes_for_meeting(
             audio_mode,
             audio_url,
             max_audio_minutes,
+            getattr(request, "user_template", None),
         )
 
         return JSONResponse(

@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useParams, useNavigate } from '@tanstack/react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Copy, Share2, Send, ChevronRight, MessageSquare, Sparkles, Trash2 } from 'lucide-react'
+import { Copy, Share2, Send, ChevronRight, MessageSquare, Sparkles, Trash2, RefreshCw } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { cn } from '@/lib/cn'
 import { api, streamText } from '@/lib/api'
@@ -54,6 +54,9 @@ export function NotesPage() {
       queryClient.invalidateQueries({ queryKey: ['meetings'] })
       navigate({ to: '/' })
     },
+    onError: (err) => {
+      alert(`Failed to delete meeting: ${err instanceof Error ? err.message : String(err)}`)
+    },
   })
 
   function handleDelete() {
@@ -87,7 +90,7 @@ export function NotesPage() {
     mutationFn: () =>
       api.post<{ status: string }>('/generate-detailed-notes', {
         meeting_id: meetingId,
-        template_id: 'standard_meeting',
+        template_id: 'auto',
         model: 'gemini',
       }),
     onSuccess: () => {
@@ -171,6 +174,17 @@ export function NotesPage() {
 
           {/* Right: Actions */}
           <div className="flex items-center gap-[10px]">
+            {hasNotes && (
+              <button
+                onClick={() => generateNotesMutation.mutate()}
+                disabled={isGenerating}
+                title="Regenerate notes"
+                className="flex items-center justify-center rounded-[9px] border-none cursor-pointer transition-colors hover:bg-white/10 disabled:opacity-40"
+                style={{ background: 'rgba(255,255,255,0.05)', color: 'rgba(255,255,255,0.55)', width: 32, height: 32 }}
+              >
+                <RefreshCw size={14} className={isGenerating ? 'animate-spin' : ''} />
+              </button>
+            )}
             <button
               onClick={handleCopy}
               className="flex items-center gap-[7px] text-[13px] font-medium px-[14px] py-[7px] rounded-[9px] border-none cursor-pointer transition-colors hover:bg-white/10"

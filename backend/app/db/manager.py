@@ -2825,6 +2825,55 @@ class DatabaseManager:
                 datetime.utcnow(),
             )
 
+    async def offload_ai_host_state(self, session_id: str) -> Optional[str]:
+        """
+        Move ai_host_state from inline JSONB to object storage.
+        Returns the storage path on success, None if no state to offload or already offloaded.
+        """
+        async with self._get_connection() as conn:
+            row = await conn.fetchrow(
+                "SELECT metadata FROM recording_sessions WHERE session_id = $1",
+                session_id,
+            )
+        if not row:
+            return None
+
+        meta = row["metadata"] or {}
+        if isinstance(meta, str):
+            meta = json.loads(meta)
+
+        # Already offloaded
+        if meta.get("ai_host_state_path"):
+            return meta["ai_host_state_path"]
+
+        state = meta.get("ai_host_state")
+        if not state:
+            return None
+
+        try:
+            result = await DocumentStorageService.save_ai_host_state(session_id, state)
+        except Exception as exc:
+            logger.warning("[DB] Failed to offload ai_host_state for %s: %s", session_id, exc)
+            return None
+
+        path = result["path"]
+        # Atomically: remove inline blob, set path pointer
+        async with self._get_connection() as conn:
+            await conn.execute(
+                """
+                UPDATE recording_sessions
+                SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'ai_host_state')
+                               || jsonb_build_object('ai_host_state_path', $2::text),
+                    updated_at = $3
+                WHERE session_id = $1
+                """,
+                session_id,
+                path,
+                datetime.utcnow(),
+            )
+        logger.info("[DB] ai_host_state offloaded to storage for session %s → %s", session_id, path)
+        return path
+
     async def reset_diarization_chunk_jobs(self, meeting_id: str):
         async with self._get_connection() as conn:
             await conn.execute(

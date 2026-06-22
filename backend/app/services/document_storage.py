@@ -190,3 +190,26 @@ class DocumentStorageService:
             return None
         result = payload.get("result")
         return result if isinstance(result, dict) else None
+
+    # ── AI host state ─────────────────────────────────────────────────────────
+
+    @staticmethod
+    def ai_host_state_path(session_id: str) -> str:
+        return f"sessions/{session_id}/ai_host_state.json"
+
+    @classmethod
+    async def save_ai_host_state(
+        cls, session_id: str, state: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        path = cls.ai_host_state_path(session_id)
+        sha256, byte_size, final_path, _ = await cls.save_json(
+            path, {"session_id": session_id, "state": state}
+        )
+        return {"path": final_path, "sha256": sha256, "byte_size": byte_size}
+
+    @classmethod
+    async def load_ai_host_state(cls, path: Optional[str]) -> Optional[Dict[str, Any]]:
+        payload = await cls.load_json(path)
+        if not payload:
+            return None
+        return payload.get("state") if isinstance(payload.get("state"), dict) else None

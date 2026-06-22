@@ -29,7 +29,7 @@ def generate_meeting_notes_task(
     meeting_id: str,
     user_email: str,
     source: str = "recall_bot",
-    template_id: str = "standard_meeting",
+    template_id: str = "auto",
     custom_context: str = "",
 ):
     """

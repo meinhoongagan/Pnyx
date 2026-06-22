@@ -1,6 +1,6 @@
 use tauri::{
     image::Image,
-    menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, Wry,
 };
@@ -30,10 +30,11 @@ pub struct TrayMeeting {
 ///
 /// Structure:
 ///   -- TODAY --
-///   [Meeting 1 (time)]
-///   [Meeting 2 (time)]
-///   -- TOMORROW --
-///   [Meeting 3 (time)]
+///   [time · Meeting 1]
+///   [time · Meeting 2]
+///   Tomorrow ▶
+///     [time · Meeting 1]
+///     [time · Meeting 2]
 ///   ─────────────────────────
 ///   Open Pnyx
 ///   ─────────────────────────
@@ -44,7 +45,7 @@ fn build_tray_menu(app: &AppHandle<Wry>, meetings: &[TrayMeeting]) -> tauri::Res
     let today_meetings: Vec<&TrayMeeting> = meetings.iter().filter(|m| !m.is_tomorrow).collect();
     let tomorrow_meetings: Vec<&TrayMeeting> = meetings.iter().filter(|m| m.is_tomorrow).collect();
 
-    // Group Today
+    // Today section
     let header_today = MenuItem::with_id(app, "header-today", "-- TODAY --", false, None::<&str>)?;
     items.push(Box::new(header_today));
     if today_meetings.is_empty() {
@@ -59,22 +60,18 @@ fn build_tray_menu(app: &AppHandle<Wry>, meetings: &[TrayMeeting]) -> tauri::Res
         }
     }
 
-    let sep_group = PredefinedMenuItem::separator(app)?;
-    items.push(Box::new(sep_group));
-
-    // Group Tomorrow
-    let header_tomorrow = MenuItem::with_id(app, "header-tomorrow", "-- TOMORROW --", false, None::<&str>)?;
-    items.push(Box::new(header_tomorrow));
-    if tomorrow_meetings.is_empty() {
-        let placeholder = MenuItem::with_id(app, "no-tomorrow", "No meetings tomorrow", false, None::<&str>)?;
-        items.push(Box::new(placeholder));
-    } else {
+    // Tomorrow section — hidden behind a submenu so names don't clutter the menu bar view
+    if !tomorrow_meetings.is_empty() {
+        let mut t_items: Vec<Box<dyn IsMenuItem<Wry>>> = Vec::new();
         for m in tomorrow_meetings {
             let label = format!("{} · {}", m.time_label, m.title);
             let id = format!("meeting:{}", m.id);
             let item = MenuItem::with_id(app, id, label, true, None::<&str>)?;
-            items.push(Box::new(item));
+            t_items.push(Box::new(item));
         }
+        let t_refs: Vec<&dyn IsMenuItem<Wry>> = t_items.iter().map(|b| b.as_ref()).collect();
+        let tomorrow_sub = Submenu::with_id_and_items(app, "tomorrow-sub", "Tomorrow", true, &t_refs)?;
+        items.push(Box::new(tomorrow_sub));
     }
 
     let sep1 = PredefinedMenuItem::separator(app)?;
