@@ -39,6 +39,7 @@ class HostSuggestion(BaseModel):
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     timestamp: str
     status: str = "suggested"
+    source_type: str = "explicit_meeting_fact"  # explicit_meeting_fact | ai_recommendation | user_note
     source_excerpt: Optional[str] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
 

@@ -7,7 +7,7 @@ never raw transcript during the writing step.
 """
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Optional
+from typing import List, Optional, Dict
 
 
 # ── Classification types ──────────────────────────────────────────────────────
@@ -16,10 +16,12 @@ class MeetingType(Enum):
     PLANNING = "planning"
     STATUS_REVIEW = "status_review"
     STRATEGY_DECISION = "strategy_decision"
+    ARCHITECTURE_DECISION = "architecture_decision"
     CUSTOMER = "customer"
     PEOPLE = "people"
     INCIDENT_POSTMORTEM = "incident_postmortem"
     GENERAL = "general"
+    EXPLORATION = "exploration"
 
 
 class MeetingSubtype(Enum):
@@ -48,6 +50,7 @@ class DensityMode(Enum):
 class ClassificationResult:
     meeting_type: MeetingType = MeetingType.GENERAL
     subtype: MeetingSubtype = MeetingSubtype.NONE
+    secondary_types: List["MeetingType"] = field(default_factory=list)
     confidence: float = 0.0
 
     @property
@@ -62,6 +65,7 @@ class ClassificationResult:
         return {
             "meeting_type": self.type_key,
             "subtype": self.subtype_key,
+            "secondary_types": [t.value for t in self.secondary_types],
             "confidence": round(self.confidence, 3),
         }
 
@@ -84,6 +88,7 @@ class EnrichedDecision:
     room_consensus: str = "unclear"  # agreed | majority | reluctant | unclear
     confidence: float = 0.8
     pinned: bool = False         # user explicitly pinned this item
+    importance_score: float = 1.0  # decisions always high-importance
 
 
 @dataclass
@@ -94,6 +99,9 @@ class EnrichedAction:
     why: str = ""                # which decision or discussion triggered this
     depends_on: Optional[str] = None
     pinned: bool = False
+    confidence: float = 0.8
+    owner_confidence: float = 0.8  # 1.0=real name, 0.5=speaker label, 0.3=inferred
+    importance_score: float = 0.5
 
 
 @dataclass
@@ -105,6 +113,7 @@ class EnrichedDiscussion:
     blocking_on: str = ""       # what must happen to resolve this
     stakes: str = ""            # what breaks if unresolved
     confidence: float = 0.8
+    importance_score: float = 0.5
 
 
 @dataclass
@@ -115,6 +124,8 @@ class EnrichedRisk:
     raised_by: str = ""
     mitigation: str = ""
     is_blocker: bool = False     # blocking right now vs future risk
+    confidence: float = 0.8
+    importance_score: float = 0.5
 
 
 @dataclass
@@ -124,6 +135,8 @@ class KeyMetric:
     context: str = ""            # which decision this number belongs to
     direction: str = "current"   # improved | worsened | target | current
     compared_to: Optional[str] = None   # "$6/hr previously"
+    confidence: float = 0.9
+    importance_score: float = 0.7  # metrics default higher — usually cited for a reason
 
 
 @dataclass
@@ -143,6 +156,57 @@ class TopicSegment:
 
 
 @dataclass
+class CustomerPain:
+    pain: str
+    frequency: str = ""   # "mentioned N times" / "recurring" / "one-off"
+    severity: str = "medium"  # high / medium / low
+    evidence: str = ""    # verbatim customer quote or concrete example
+
+
+@dataclass
+class CustomerObjection:
+    objection: str
+    response: str = ""    # how it was addressed ("" if unaddressed)
+    impact: str = "concern"  # deal-blocking / concern / minor
+
+
+@dataclass
+class BuyingSignal:
+    signal: str
+    strength: str = "medium"  # strong / medium / weak
+    evidence: str = ""    # verbatim customer quote or concrete example
+
+
+@dataclass
+class FeatureRequest:
+    feature: str
+    frequency: str = ""
+    context: str = ""
+    evidence: str = ""    # verbatim customer quote or concrete example
+
+
+@dataclass
+class MeetingNarrative:
+    """5-question understanding layer extracted from the full transcript."""
+    why_meeting_happened: str = ""   # what triggered this meeting
+    core_question: str = ""          # the central question being resolved
+    what_changed: str = ""           # what shifted during the meeting
+    outcome: str = ""                # decision, conclusion, or "unresolved"
+    what_happens_next: str = ""      # 1-sentence forward look
+
+
+@dataclass
+class TopicFacts:
+    """Facts grouped by the topic segment they came from — preserves discussion flow."""
+    topic: str
+    decisions: List["EnrichedDecision"] = field(default_factory=list)
+    actions: List["EnrichedAction"] = field(default_factory=list)
+    discussions: List["EnrichedDiscussion"] = field(default_factory=list)
+    risks: List["EnrichedRisk"] = field(default_factory=list)
+    metrics: List["KeyMetric"] = field(default_factory=list)
+
+
+@dataclass
 class EnrichedStructuredFacts:
     """All structured evidence produced by either path before synthesis."""
     meeting_summary: str = ""    # running summary from AI participant (Path A) or empty
@@ -154,6 +218,13 @@ class EnrichedStructuredFacts:
     observations: List[EnrichedObservation] = field(default_factory=list)
     topic_segments: List[TopicSegment] = field(default_factory=list)
     source: str = "unknown"      # "ai_participant" | "batch_extraction"
+    narrative: Optional[MeetingNarrative] = None
+    topic_facts: List[TopicFacts] = field(default_factory=list)
+    # Customer-specific entities (Phase 6) — populated only for CUSTOMER meetings
+    customer_pains: List[CustomerPain] = field(default_factory=list)
+    customer_objections: List[CustomerObjection] = field(default_factory=list)
+    buying_signals: List[BuyingSignal] = field(default_factory=list)
+    feature_requests: List[FeatureRequest] = field(default_factory=list)
 
     def has_enough_to_synthesize(self) -> bool:
         return bool(

@@ -136,9 +136,10 @@ app.add_exception_handler(_StarletteHTTPException, _sanitizing_http_exception_ha
 # Origins are env-driven so prod doesn't ship localhost in the allowlist.
 _ENV = os.getenv("ENVIRONMENT", "development").lower()
 _default_origins = (
-    "http://localhost:3118,http://localhost:3000"
+    # tauri://localhost is the WebView origin for the installed Tauri desktop app
+    "http://localhost:3118,http://localhost:3000,tauri://localhost,https://tauri.localhost"
     if _ENV != "production"
-    else "https://pnyxx.vercel.app,https://meet.quexio.com"
+    else "https://pnyxx.vercel.app,https://meet.quexio.com,tauri://localhost,https://tauri.localhost"
 )
 origins = [
     o.strip()

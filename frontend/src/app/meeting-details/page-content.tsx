@@ -101,6 +101,7 @@ export default function PageContent({
     modelConfig: modelConfig.modelConfig,
     isModelConfigLoading: modelConfig.isLoading,
     selectedTemplate: templates.selectedTemplate,
+    userTemplate: templates.userTemplate,
     onMeetingUpdated,
     updateMeetingTitle: meetingData.updateMeetingTitle,
     setAiSummary: meetingData.setAiSummary,
@@ -452,6 +453,8 @@ export default function PageContent({
             availableTemplates={templates.availableTemplates}
             selectedTemplate={templates.selectedTemplate}
             onTemplateSelect={templates.handleTemplateSelection}
+            userTemplate={templates.userTemplate}
+            onUserTemplateChange={templates.setUserTemplate}
             isModelConfigLoading={modelConfig.isLoading}
             onDeleteMeeting={() => meetingOperations.handleDeleteMeeting(router)}
           />

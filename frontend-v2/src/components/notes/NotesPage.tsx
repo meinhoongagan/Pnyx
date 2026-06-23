@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, Children, isValidElement } from 'react'
+import type { ReactNode } from 'react'
 import { useParams, useNavigate } from '@tanstack/react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Copy, Share2, Send, ChevronRight, MessageSquare, Sparkles, Trash2, RefreshCw } from 'lucide-react'
@@ -35,6 +36,52 @@ interface MeetingDetail {
   transcripts: TranscriptSegment[]
 }
 
+// ── Evidence ⓘ button ─────────────────────────────────────────────────────────
+
+function EvidenceButton({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <span className="inline-flex flex-wrap items-baseline gap-1 ml-1">
+      <button
+        onClick={() => setOpen(o => !o)}
+        title={open ? 'Hide evidence' : 'Show source evidence'}
+        className="inline-flex items-center justify-center rounded-full border-none cursor-pointer font-medium"
+        style={{
+          fontSize: 11,
+          lineHeight: 1,
+          padding: '2px 6px',
+          background: open ? 'rgba(125,107,255,0.28)' : 'rgba(125,107,255,0.13)',
+          color: open ? '#b3a4ff' : '#9b8cff',
+          verticalAlign: 'middle',
+          transition: 'background 0.15s',
+        }}
+      >
+        ⓘ
+      </button>
+      {open && (
+        <span className="text-[12.5px] italic leading-relaxed" style={{ color: 'rgba(255,255,255,0.38)' }}>
+          {children}
+        </span>
+      )}
+    </span>
+  )
+}
+
+/**
+ * Find the index of the **Evidence** bold node inside ReactMarkdown paragraph children.
+ * Returns -1 if not present.
+ */
+function evidenceIndex(children: ReactNode): number {
+  return Children.toArray(children).findIndex(
+    child =>
+      isValidElement(child) &&
+      child.type === 'strong' &&
+      (child.props as { children?: unknown }).children === 'Evidence',
+  )
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+
 const TABS = ['Notes', 'Transcript'] as const
 type Tab = typeof TABS[number]
 
@@ -70,7 +117,7 @@ export function NotesPage() {
     queryFn: () => api.get<MeetingDetail>(`/get-meeting/${meetingId}`),
   })
 
-  const { data: summaryResp, isLoading: summaryLoading } = useQuery({
+  const { data: summaryResp, isLoading: summaryLoading, failureCount } = useQuery({
     queryKey: ['summary', meetingId],
     queryFn: () => api.get<SummaryResponse>(`/get-summary/${meetingId}`),
     enabled: !!meetingId,
@@ -78,13 +125,19 @@ export function NotesPage() {
     refetchInterval: pollInterval as number | false,
   })
 
-  // Stop polling once completed
+  // Stop polling once completed, failed, or backend unreachable
   useEffect(() => {
     const status = summaryResp?.status
     if (status === 'completed' || status === 'failed') {
       setPollInterval(false)
     }
   }, [summaryResp?.status])
+
+  useEffect(() => {
+    if (failureCount >= 2) {
+      setPollInterval(false)
+    }
+  }, [failureCount])
 
   const generateNotesMutation = useMutation({
     mutationFn: () =>
@@ -147,7 +200,8 @@ export function NotesPage() {
   const markdown = summaryResp?.data?.markdown
   const notesStatus = summaryResp?.status
   const hasNotes = notesStatus === 'completed' && !!markdown
-  const isGenerating = generateNotesMutation.isPending || (notesStatus === 'pending' || notesStatus === 'processing')
+  const isGenerating = generateNotesMutation.isPending ||
+    (pollInterval !== false && (notesStatus === 'pending' || notesStatus === 'processing'))
   const createdAt = meeting?.created_at ? new Date(meeting.created_at) : null
   const dateStr = createdAt?.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })
   const transcripts = meeting?.transcripts ?? []
@@ -255,7 +309,21 @@ export function NotesPage() {
                         h1: ({ children }) => <h1 className="text-[22px] font-bold mt-8 mb-3 tracking-tight" style={{ color: '#fff' }}>{children}</h1>,
                         h2: ({ children }) => <h2 className="text-[17px] font-semibold mt-7 mb-2" style={{ color: 'rgba(255,255,255,0.9)' }}>{children}</h2>,
                         h3: ({ children }) => <h3 className="text-[15px] font-semibold mt-5 mb-2" style={{ color: 'rgba(255,255,255,0.8)' }}>{children}</h3>,
-                        p: ({ children }) => <p className="text-[14.5px] leading-[1.7] mb-3 m-0" style={{ color: 'rgba(255,255,255,0.72)' }}>{children}</p>,
+                        p: ({ children }) => {
+                          const evIdx = evidenceIndex(children)
+                          if (evIdx !== -1) {
+                            const arr = Children.toArray(children)
+                            const before = arr.slice(0, evIdx)
+                            const after = arr.slice(evIdx + 1) // skip the "Evidence" strong node
+                            return (
+                              <p className="text-[14.5px] leading-[1.7] mb-2 m-0" style={{ color: 'rgba(255,255,255,0.72)' }}>
+                                {before}
+                                <EvidenceButton>{after}</EvidenceButton>
+                              </p>
+                            )
+                          }
+                          return <p className="text-[14.5px] leading-[1.7] mb-3 m-0" style={{ color: 'rgba(255,255,255,0.72)' }}>{children}</p>
+                        },
                         ul: ({ children }) => <ul className="pl-5 mb-3 flex flex-col gap-1" style={{ color: 'rgba(255,255,255,0.7)', listStyleType: 'disc' }}>{children}</ul>,
                         ol: ({ children }) => <ol className="pl-5 mb-3 flex flex-col gap-1" style={{ color: 'rgba(255,255,255,0.7)', listStyleType: 'decimal' }}>{children}</ol>,
                         li: ({ children }) => <li className="text-[14px] leading-[1.65]">{children}</li>,

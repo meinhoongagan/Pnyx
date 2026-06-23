@@ -82,7 +82,7 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
         NoteSection(
             title="Next Steps",
-            instruction="- **[Owner]** — [task] — by [date]",
+            instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
         ),
     ]),
 
@@ -111,7 +111,7 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
         NoteSection(
             title="Next Steps",
-            instruction="- **[Owner]** — [task] — by [date]",
+            instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
         ),
     ]),
 
@@ -138,7 +138,7 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
         NoteSection(
             title="Next Steps",
-            instruction="- **[Owner]** — [task] — by [date]",
+            instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
         ),
     ]),
 
@@ -172,7 +172,7 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
         NoteSection(
             title="Next Steps",
-            instruction="- **[Owner]** — [task] — by [date]",
+            instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
         ),
     ]),
 
@@ -209,7 +209,7 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
         NoteSection(
             title="Next Steps",
-            instruction="- **[Owner]** — [task] — by [date]",
+            instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
         ),
     ]),
 
@@ -239,7 +239,7 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
         NoteSection(
             title="Follow-ups",
-            instruction="- **[Owner]** — [task] — by [date]",
+            instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
         ),
     ]),
 
@@ -272,7 +272,7 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
         NoteSection(
             title="Next Steps",
-            instruction="- **[Owner]** — [task] — by [date]",
+            instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
         ),
     ]),
 
@@ -294,7 +294,7 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
         NoteSection(
             title="Next Steps",
-            instruction="- **[Owner]** — [task] — by [date]",
+            instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
         ),
     ]),
 
@@ -347,6 +347,47 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
     ]),
 
+    # ── ARCHITECTURE DECISION ─────────────────────────────────────────────────
+    (MeetingType.ARCHITECTURE_DECISION, MeetingSubtype.NONE): NoteStructure(sections=[
+        NoteSection(
+            title="Central Question",
+            instruction=(
+                "One sentence: what specific decision was this meeting trying to resolve? "
+                "Include the constraint or trigger that made this decision necessary now."
+            ),
+        ),
+        NoteSection(
+            title="Arguments For",
+            instruction=(
+                "- **[Option]**: [strongest argument made for it] — supported by [evidence or constraint]"
+            ),
+        ),
+        NoteSection(
+            title="Arguments Against",
+            instruction=(
+                "- **[Option]**: [strongest objection raised] — [who raised it or what data supports it]"
+            ),
+        ),
+        NoteSection(
+            title="Decision",
+            instruction=(
+                "**[What was decided]** — [one sentence on what exactly was chosen or rejected].\n"
+                "Evidence: [specific numbers, benchmarks, or constraints that closed the debate]"
+            ),
+        ),
+        NoteSection(
+            title="Why This Won",
+            instruction=(
+                "The deciding factor in plain language: what specific argument, number, or constraint "
+                "ended the debate. Not a summary of all tradeoffs — just the thing that tipped it."
+            ),
+        ),
+        NoteSection(
+            title="Next Steps",
+            instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
+        ),
+    ]),
+
     # ── INCIDENT / POSTMORTEM ─────────────────────────────────────────────────
     (MeetingType.INCIDENT_POSTMORTEM, MeetingSubtype.NONE): NoteStructure(sections=[
         NoteSection(
@@ -394,6 +435,82 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
     ]),
 
+    # ── EXPLORATION / WORKING SESSION ─────────────────────────────────────────
+    # No Decision, Central Question, Arguments For/Against, or Why This Won.
+    # Facts-first: Observation → Evidence → Implication.
+    (MeetingType.EXPLORATION, MeetingSubtype.NONE): NoteStructure(sections=[
+        NoteSection(
+            title="Context",
+            instruction=(
+                "[What was being tested, investigated, or explored and why — 1-2 sentences. "
+                "Do NOT frame this as a decision or a debate.]"
+            ),
+        ),
+        NoteSection(
+            title="Observations",
+            instruction=(
+                "For each thing participants actually saw, heard, or experienced — NO inferences.\n"
+                "**Observation**: [paraphrase of what was directly said or seen — transcript only]\n"
+                "**Evidence**: [exact quote or specific example from transcript]\n\n"
+                "FORBIDDEN in this section: causes, consequences, business impact, collaboration "
+                "barriers, accessibility concerns, preparation issues, recommendations, solutions, "
+                "'should' statements, or anything the participants did NOT explicitly say."
+            ),
+        ),
+        NoteSection(
+            title="Risks",
+            instruction=(
+                "- [Risk] — Severity: [High / Med / Low]\n"
+                "Only include risks explicitly named by a participant. "
+                "Do NOT infer risks from observations."
+            ),
+            required=False,
+            omit_if_empty=True,
+        ),
+        NoteSection(
+            title="Open Questions",
+            instruction=(
+                "- [Question that was explicitly asked and left unanswered]\n"
+                "Only include questions that someone actually voiced. "
+                "Do NOT generate strategic questions."
+            ),
+            required=False,
+            omit_if_empty=True,
+        ),
+        NoteSection(
+            title="Possible Implications",
+            instruction=(
+                "Format each item as: If [observation], then [possible consequence] — [High/Med]\n"
+                "Rules: omit if confidence < 0.85. Never present as fact — always as inference. "
+                "Omit section entirely if no implication is strongly supported by the data."
+            ),
+            required=False,
+            omit_if_empty=True,
+        ),
+        NoteSection(
+            title="Potential Ideas",
+            instruction=(
+                "- [Idea] — suggested by: [name or 'a participant']\n"
+                "ONLY include when a named or clearly identified participant said something like "
+                "'what if', 'maybe we should', 'we could try', 'one idea is'. "
+                "Do NOT include if speaker identity is unclear or garbled. "
+                "Do NOT generate ideas from observations. Omit section entirely if none."
+            ),
+            required=False,
+            omit_if_empty=True,
+        ),
+        NoteSection(
+            title="Next Steps",
+            instruction=(
+                "- **[Owner]** — [task] "
+                "(add `— by <date>` only if a specific deadline was explicitly stated in the meeting)\n"
+                "Omit entirely if no concrete next steps were stated."
+            ),
+            required=False,
+            omit_if_empty=True,
+        ),
+    ]),
+
     # ── GENERAL ───────────────────────────────────────────────────────────────
     (MeetingType.GENERAL, MeetingSubtype.NONE): NoteStructure(sections=[
         NoteSection(
@@ -415,10 +532,150 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         ),
         NoteSection(
             title="Next Steps",
-            instruction="- **[Owner]** — [task] — by [date]",
+            instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
         ),
     ]),
 }
+
+
+# ── Secondary-type supplemental sections ──────────────────────────────────────
+# One section per secondary type. Injected before "Next Steps" when the classifier
+# reports a secondary type alongside the primary. Primary structure is never replaced.
+_SECONDARY_SECTIONS: Dict[MeetingType, NoteSection] = {
+
+    MeetingType.PLANNING: NoteSection(
+        title="Owner Commitments",
+        instruction=(
+            "Surface concrete ownership that emerged from this meeting — distinct from the "
+            "primary structure's Next Steps when planning-level commitments were made.\n"
+            "- **[Owner]** — [deliverable] — Target: [date or milestone if explicitly stated]"
+        ),
+        required=False,
+        omit_if_empty=True,
+    ),
+
+    MeetingType.STRATEGY_DECISION: NoteSection(
+        title="Strategic Implications",
+        instruction=(
+            "Only include when this meeting's findings directly inform a product or business bet.\n"
+            "- [Implication] — Supported by: [specific finding or data from this meeting]"
+        ),
+        required=False,
+        omit_if_empty=True,
+    ),
+
+    MeetingType.INCIDENT_POSTMORTEM: NoteSection(
+        title="Root Cause & Prevention",
+        instruction=(
+            "Include when a status review or other meeting uncovered a production issue.\n"
+            "**Root cause**: [what failed and why]\n"
+            "**Prevention**: - **[Owner]** — [specific fix] — by [date if stated]"
+        ),
+        required=False,
+        omit_if_empty=True,
+    ),
+
+    MeetingType.CUSTOMER: NoteSection(
+        title="Customer Signal",
+        instruction=(
+            "Include when customer evidence was presented to inform planning or strategy.\n"
+            "- [Signal] — Source: [customer name / segment if stated] — "
+            "Implication: [how it affects the plan]"
+        ),
+        required=False,
+        omit_if_empty=True,
+    ),
+
+    MeetingType.STATUS_REVIEW: NoteSection(
+        title="Current Status",
+        instruction=(
+            "Include when an architecture or planning meeting opened with a status check.\n"
+            "**Status**: [On Track / At Risk / Blocked]\n"
+            "- [Key metric or milestone]: [current state]"
+        ),
+        required=False,
+        omit_if_empty=True,
+    ),
+
+    MeetingType.PEOPLE: NoteSection(
+        title="Team Health Signal",
+        instruction=(
+            "Include when a planning or strategy meeting surfaced people or morale signals.\n"
+            "- [Signal] — Owner: **[name if stated]**"
+        ),
+        required=False,
+        omit_if_empty=True,
+    ),
+
+    MeetingType.ARCHITECTURE_DECISION: NoteSection(
+        title="Technical Decision",
+        instruction=(
+            "Include when a planning, strategy, or status meeting also resolved a technical choice.\n"
+            "**Decision**: [what was decided]\n"
+            "**Rationale**: [why this approach — data or reasoning cited in the meeting]\n"
+            "**Trade-offs**: - [what was accepted / what was ruled out]"
+        ),
+        required=False,
+        omit_if_empty=True,
+    ),
+}
+
+
+def get_secondary_sections(secondary_types: List[MeetingType]) -> List[NoteSection]:
+    """Return supplemental NoteSection objects for each recognised secondary type."""
+    return [_SECONDARY_SECTIONS[t] for t in secondary_types if t in _SECONDARY_SECTIONS]
+
+
+def inject_secondary_sections(
+    structure: NoteStructure,
+    secondary_types: List[MeetingType],
+) -> NoteStructure:
+    """
+    Return a copy of structure with secondary-type sections inserted before Next Steps.
+    No-op if secondary_types is empty or none map to known supplemental sections.
+    """
+    extra = get_secondary_sections(secondary_types)
+    if not extra:
+        return structure
+
+    sections = list(structure.sections)
+    # Insert before the last "Next Steps" (or "Follow-ups") section if present,
+    # otherwise append at end.
+    insert_at = len(sections)
+    for i, sec in enumerate(sections):
+        if sec.title.lower() in ("next steps", "follow-ups", "follow ups"):
+            insert_at = i
+            break
+
+    new_sections = sections[:insert_at] + extra + sections[insert_at:]
+    return NoteStructure(
+        sections=new_sections,
+        embed_metrics=structure.embed_metrics,
+        embed_decisions=structure.embed_decisions,
+    )
+
+
+_EXECUTIVE_SUMMARY_SECTION = NoteSection(
+    title="Executive Summary",
+    instruction=(
+        "[3–5 sentences drawn from the Meeting Narrative block. "
+        "Answer: why this meeting happened, what changed, and what happens next. "
+        "Write in plain prose — no bullets.]"
+    ),
+    required=False,
+)
+
+
+def _with_exec_summary(structure: NoteStructure) -> NoteStructure:
+    """Return a copy of the structure with Executive Summary prepended."""
+    if structure.sections and structure.sections[0].title == "Executive Summary":
+        return structure
+    from dataclasses import replace
+    return NoteStructure(
+        sections=[_EXECUTIVE_SUMMARY_SECTION] + structure.sections,
+        embed_metrics=structure.embed_metrics,
+        embed_decisions=structure.embed_decisions,
+    )
 
 
 def get_structure(meeting_type: MeetingType, subtype: MeetingSubtype) -> NoteStructure:
@@ -433,17 +690,17 @@ def get_structure(meeting_type: MeetingType, subtype: MeetingSubtype) -> NoteStr
     """
     key = (meeting_type, subtype)
     if key in NOTE_STRUCTURES:
-        return NOTE_STRUCTURES[key]
+        return _with_exec_summary(NOTE_STRUCTURES[key])
 
     # Per-type default avoids falling to GENERAL for planning/customer/people
     default_sub = _TYPE_DEFAULTS.get(meeting_type)
     if default_sub is not None:
         default_key = (meeting_type, default_sub)
         if default_key in NOTE_STRUCTURES:
-            return NOTE_STRUCTURES[default_key]
+            return _with_exec_summary(NOTE_STRUCTURES[default_key])
 
     none_key = (meeting_type, MeetingSubtype.NONE)
     if none_key in NOTE_STRUCTURES:
-        return NOTE_STRUCTURES[none_key]
+        return _with_exec_summary(NOTE_STRUCTURES[none_key])
 
-    return NOTE_STRUCTURES[(MeetingType.GENERAL, MeetingSubtype.NONE)]
+    return _with_exec_summary(NOTE_STRUCTURES[(MeetingType.GENERAL, MeetingSubtype.NONE)])

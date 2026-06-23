@@ -19,6 +19,7 @@ from .models import (
     EnrichedRisk,
     EnrichedStructuredFacts,
     KeyMetric,
+    TopicFacts,
 )
 
 logger = logging.getLogger(__name__)
@@ -142,5 +143,17 @@ def load_from_ai_participant(ai_host_state: Dict[str, Any]) -> Optional[Enriched
     if loaded == 0 and not meeting_summary:
         logger.info("[NotesLoader] Insufficient AI participant data → falling through to Path B")
         return None
+
+    # Build a single TopicFacts bucket so synthesizer uses topic-grouped block
+    if loaded > 0:
+        tf = TopicFacts(
+            topic="Meeting",
+            decisions=list(facts.decisions),
+            actions=list(facts.actions),
+            discussions=list(facts.discussions),
+            risks=list(facts.risks),
+            metrics=list(facts.metrics),
+        )
+        facts.topic_facts = [tf]
 
     return facts

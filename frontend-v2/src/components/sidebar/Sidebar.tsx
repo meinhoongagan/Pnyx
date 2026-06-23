@@ -1,10 +1,11 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link, useRouterState, useNavigate } from '@tanstack/react-router'
-import { Settings, Mic, Upload, Trash2 } from 'lucide-react'
+import { Settings, Mic, Upload, Trash2, Check } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { api } from '@/lib/api'
 import { getStoredUser } from '@/lib/auth'
 import { useSettings } from '@/contexts/SettingsContext'
+import { useRef, useState } from 'react'
 
 interface Meeting {
   id: string
@@ -52,6 +53,9 @@ export function Sidebar() {
   const { openSettings } = useSettings()
 
   const queryClient = useQueryClient()
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null)
+  const pendingDeleteTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
   const deleteMutation = useMutation({
     mutationFn: (meetingId: string) => api.post('/delete-meeting', { meeting_id: meetingId }),
     onSuccess: (_, deletedId) => {
@@ -60,13 +64,24 @@ export function Sidebar() {
         navigate({ to: '/' })
       }
     },
+    onError: (err) => {
+      alert(`Failed to delete: ${err instanceof Error ? err.message : String(err)}`)
+    },
   })
 
-  function handleDelete(e: React.MouseEvent, meetingId: string, title: string) {
+  function handleDelete(e: React.MouseEvent, meetingId: string) {
     e.preventDefault()
     e.stopPropagation()
-    if (window.confirm(`Are you sure you want to permanently delete "${title || 'Untitled meeting'}"?`)) {
+    if (pendingDelete === meetingId) {
+      // Second click within 3s → confirm delete
+      if (pendingDeleteTimer.current) clearTimeout(pendingDeleteTimer.current)
+      setPendingDelete(null)
       deleteMutation.mutate(meetingId)
+    } else {
+      // First click → arm for 3 seconds
+      if (pendingDeleteTimer.current) clearTimeout(pendingDeleteTimer.current)
+      setPendingDelete(meetingId)
+      pendingDeleteTimer.current = setTimeout(() => setPendingDelete(null), 3000)
     }
   }
 
@@ -143,12 +158,17 @@ export function Sidebar() {
                     {m.title || 'Untitled meeting'}
                   </span>
                   <button
-                    onClick={(e) => handleDelete(e, m.id, m.title)}
+                    onClick={(e) => handleDelete(e, m.id)}
                     disabled={deleteMutation.isPending}
-                    className="opacity-0 group-hover:opacity-100 flex items-center justify-center p-1 rounded hover:bg-white/10 text-white/45 hover:text-red-400 border-none bg-transparent cursor-pointer transition-all disabled:opacity-30"
-                    title="Delete meeting"
+                    className={cn(
+                      'flex items-center justify-center p-1 rounded border-none bg-transparent cursor-pointer transition-all disabled:opacity-30',
+                      pendingDelete === m.id
+                        ? 'opacity-100 text-red-400 hover:bg-red-500/20'
+                        : 'opacity-0 group-hover:opacity-100 text-white/45 hover:text-red-400 hover:bg-white/10'
+                    )}
+                    title={pendingDelete === m.id ? 'Click again to confirm delete' : 'Delete meeting'}
                   >
-                    <Trash2 size={12} />
+                    {pendingDelete === m.id ? <Check size={12} /> : <Trash2 size={12} />}
                   </button>
                 </Link>
               )

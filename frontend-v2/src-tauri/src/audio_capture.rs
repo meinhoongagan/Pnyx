@@ -1,25 +1,23 @@
-//! Native audio capture (Phase 2 — macOS system audio + mic).
+//! Native audio capture (Phase 2 — macOS system audio).
 //!
-//! On macOS we capture two sources and mix them into a single 16 kHz mono
-//! Int16 stream that is fed to the existing backend WebSocket pipeline via the
-//! frontend `AudioStreamClient` (it consumes these frames exactly where the web
-//! AudioWorklet output is consumed):
+//! On macOS we capture system audio and convert it into a 16 kHz mono Int16
+//! stream that is fed to the existing backend WebSocket pipeline via the
+//! frontend `AudioStreamClient`:
 //!
 //!   - **System audio** (remote meeting participants) via ScreenCaptureKit
-//!   - **Local mic** (local speaker) via cpal default input
 //!
-//! Both are resampled to 16 kHz mono, summed, and emitted as `AudioFrame`s over
-//! a Tauri Channel. Timestamps come from a Rust monotonic clock so the units
-//! match the web path's `AudioContext.currentTime - recordingStartTime`.
+//! Audio is resampled to 16 kHz mono and emitted as `AudioFrame`s over a Tauri
+//! Channel. Timestamps come from a Rust monotonic clock so the units match the
+//! web path's `AudioContext.currentTime - recordingStartTime`.
 //!
-//! Architecture note: cpal `Stream` and the SCK `SCStream` are not `Send`, so
-//! each is built, started and dropped inside its own dedicated thread which
-//! parks until a shared `running` flag flips. The producer callbacks only touch
-//! `Send + Sync` shared ring buffers; the mixer thread owns the channel.
+//! Architecture note: the SCK `SCStream` is not `Send`, so it is built, started
+//! and dropped inside its own dedicated thread which parks until a shared
+//! `running` flag flips. The producer callback only touches a `Send + Sync`
+//! shared ring buffer; the emitter thread owns the channel.
 
 use serde::Serialize;
 
-/// One frame of mixed, resampled audio handed to the frontend over a Channel.
+/// One frame of system audio handed to the frontend over a Channel.
 ///
 /// `timestamp_secs` is seconds since capture start (monotonic). `pcm` is 16 kHz
 /// mono signed-16-bit samples.
@@ -31,9 +29,17 @@ pub struct AudioFrame {
 
 pub const OUTPUT_SAMPLE_RATE: u32 = 16_000;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub static IS_RECORDING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_recording() -> bool {
+    IS_RECORDING.load(Ordering::Relaxed)
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{AudioFrame, OUTPUT_SAMPLE_RATE};
+    use super::{AudioFrame, OUTPUT_SAMPLE_RATE, IS_RECORDING};
 
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +47,6 @@ mod platform {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use screencapturekit::prelude::*;
     use screencapturekit::AudioBufferList;
 
@@ -130,12 +135,51 @@ mod platform {
         }
     }
 
-    /// Decode one audio buffer's little-endian f32 bytes into samples.
+    fn peak_f32(samples: &[f32]) -> f32 {
+        samples
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max)
+    }
+
+    fn peak_i16(samples: &[i16]) -> i16 {
+        samples
+            .iter()
+            .copied()
+            .map(|s| s.saturating_abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Decode one audio buffer. SCK commonly provides little-endian f32 PCM,
+    /// but some macOS/device paths can hand us little-endian i16 PCM instead.
+    /// Prefer sane f32 data and fall back to i16 when f32 decoding is empty,
+    /// non-finite, or implausibly tiny while i16 has signal.
     fn buffer_to_f32(bytes: &[u8]) -> Vec<f32> {
-        bytes
+        let f32_samples: Vec<f32> = bytes
             .chunks_exact(std::mem::size_of::<f32>())
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
+            .collect();
+        let f32_peak = peak_f32(&f32_samples);
+        let f32_is_sane = !f32_samples.is_empty()
+            && f32_samples.iter().all(|s| s.is_finite())
+            && f32_peak > 0.000_001
+            && f32_peak <= 8.0;
+        if f32_is_sane {
+            return f32_samples;
+        }
+
+        let i16_samples: Vec<f32> = bytes
+            .chunks_exact(std::mem::size_of::<i16>())
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect();
+        let i16_peak = peak_f32(&i16_samples);
+        if i16_peak > 0.000_001 {
+            return i16_samples;
+        }
+
+        f32_samples
     }
 
     /// Collapse an `AudioBufferList` (planar = one channel per buffer, or a single
@@ -188,6 +232,7 @@ mod platform {
     struct SystemAudioHandler {
         ring: Ring,
         resampler: Mutex<LinearResampler>,
+        callbacks: Mutex<u64>,
     }
 
     impl SCStreamOutputTrait for SystemAudioHandler {
@@ -206,16 +251,124 @@ mod platform {
             if mono.is_empty() {
                 return;
             }
+            let input_peak = peak_f32(&mono);
             let mut out = Vec::new();
             if let Ok(mut rs) = self.resampler.lock() {
                 rs.process(&mono, &mut out);
+            }
+            if let Ok(mut callbacks) = self.callbacks.lock() {
+                *callbacks += 1;
+                if *callbacks == 1 || *callbacks % 50 == 0 {
+                    log::info!(
+                        "[capture] sck audio callback={} input_samples={} input_peak={:.6} output_samples={} output_peak={}",
+                        *callbacks,
+                        mono.len(),
+                        input_peak,
+                        out.len(),
+                        peak_i16(&out)
+                    );
+                }
             }
             push_samples(&self.ring, &out);
         }
     }
 
+    fn downmix_to_mono(samples: &[f32], channels: usize) -> Vec<f32> {
+        if channels <= 1 {
+            return samples.to_vec();
+        }
+        samples.chunks_exact(channels)
+            .map(|frame| frame.iter().copied().sum::<f32>() / channels as f32)
+            .collect()
+    }
+
+    /// cpal mic capture: resample default input to 16 kHz mono Int16 and enqueue.
+    fn spawn_mic_thread(running: Arc<AtomicBool>, ring: Ring) -> JoinHandle<()> {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        std::thread::spawn(move || {
+            let host = cpal::default_host();
+            let Some(device) = host.default_input_device() else {
+                log::error!("[capture] no default input (mic) device");
+                return;
+            };
+            let supported = match device.default_input_config() {
+                Ok(c) => c,
+                Err(e) => {
+                    log::error!("[capture] mic default_input_config failed: {e}");
+                    return;
+                }
+            };
+            let input_rate: u32 = supported.sample_rate().into();
+            let channels = supported.channels() as usize;
+            let sample_format = supported.sample_format();
+            let config: cpal::StreamConfig = supported.into();
+
+            let resampler = Arc::new(Mutex::new(LinearResampler::new(input_rate)));
+
+            let stream: Result<cpal::Stream, String> = match sample_format {
+                cpal::SampleFormat::F32 => {
+                    let ring = ring.clone();
+                    let resampler = resampler.clone();
+                    device.build_input_stream(
+                        config.clone(),
+                        move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                            let mono = downmix_to_mono(data, channels);
+                            let mut out = Vec::new();
+                            if let Ok(mut rs) = resampler.lock() { rs.process(&mono, &mut out); }
+                            push_samples(&ring, &out);
+                        },
+                        |e| log::warn!("[capture] mic error: {e}"),
+                        None,
+                    ).map_err(|e| e.to_string())
+                }
+                cpal::SampleFormat::I16 => {
+                    let ring = ring.clone();
+                    let resampler = resampler.clone();
+                    device.build_input_stream(
+                        config,
+                        move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                            let floats: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
+                            let mono = downmix_to_mono(&floats, channels);
+                            let mut out = Vec::new();
+                            if let Ok(mut rs) = resampler.lock() { rs.process(&mono, &mut out); }
+                            push_samples(&ring, &out);
+                        },
+                        |e| log::warn!("[capture] mic error: {e}"),
+                        None,
+                    ).map_err(|e| e.to_string())
+                }
+                other => Err(format!("unsupported mic sample format: {other:?}")),
+            };
+
+            let stream = match stream {
+                Ok(s) => s,
+                Err(e) => { log::error!("[capture] mic build_input_stream failed: {e}"); return; }
+            };
+            if let Err(e) = stream.play() {
+                log::error!("[capture] mic stream play failed: {e}");
+                return;
+            }
+            log::info!("[capture] mic capture started ({input_rate} Hz, {channels} ch, {sample_format:?})");
+            while running.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            drop(stream);
+            log::info!("[capture] mic capture stopped");
+        })
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+
     fn spawn_system_audio_thread(running: Arc<AtomicBool>, ring: Ring) -> JoinHandle<()> {
         std::thread::spawn(move || {
+            if unsafe { !CGPreflightScreenCaptureAccess() } {
+                log::warn!("[capture] Screen Recording permission missing. Skipping system audio thread.");
+                return;
+            }
+            log::info!("[capture] Screen Recording permission present");
             let content = match SCShareableContent::get() {
                 Ok(c) => c,
                 Err(e) => {
@@ -249,6 +402,7 @@ mod platform {
                 SystemAudioHandler {
                     ring,
                     resampler: Mutex::new(LinearResampler::new(SCK_SAMPLE_RATE)),
+                    callbacks: Mutex::new(0),
                 },
                 SCStreamOutputType::Audio,
             );
@@ -270,111 +424,11 @@ mod platform {
         })
     }
 
-    fn spawn_mic_thread(running: Arc<AtomicBool>, ring: Ring) -> JoinHandle<()> {
-        std::thread::spawn(move || {
-            let host = cpal::default_host();
-            let Some(device) = host.default_input_device() else {
-                log::error!("[capture] no default input (mic) device");
-                return;
-            };
-            let supported = match device.default_input_config() {
-                Ok(c) => c,
-                Err(e) => {
-                    log::error!("[capture] mic default_input_config failed: {e:?}");
-                    return;
-                }
-            };
-            let input_rate = supported.sample_rate();
-            let channels = supported.channels() as usize;
-            let sample_format = supported.sample_format();
-            let config = supported.config();
-
-            let resampler = Arc::new(Mutex::new(LinearResampler::new(input_rate)));
-            let err_fn = |e: cpal::Error| log::warn!("[capture] mic stream error: {e}");
-
-            // Downmix interleaved input frames to mono f32, then resample.
-            let to_mono = move |samples: &[f32], out: &mut Vec<f32>| {
-                if channels <= 1 {
-                    out.extend_from_slice(samples);
-                    return;
-                }
-                for frame in samples.chunks_exact(channels) {
-                    let sum: f32 = frame.iter().copied().sum();
-                    out.push(sum / channels as f32);
-                }
-            };
-
-            // Only the matched arm runs, so moving the shared Arcs / closures
-            // into one data callback is fine.
-            let stream_result: Result<cpal::Stream, String> = match sample_format {
-                cpal::SampleFormat::F32 => {
-                    let ring = ring.clone();
-                    let resampler = resampler.clone();
-                    device
-                        .build_input_stream(
-                            config,
-                            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                                let mut mono = Vec::new();
-                                to_mono(data, &mut mono);
-                                let mut out = Vec::new();
-                                if let Ok(mut rs) = resampler.lock() {
-                                    rs.process(&mono, &mut out);
-                                }
-                                push_samples(&ring, &out);
-                            },
-                            err_fn,
-                            None,
-                        )
-                        .map_err(|e| e.to_string())
-                }
-                cpal::SampleFormat::I16 => {
-                    let ring = ring.clone();
-                    let resampler = resampler.clone();
-                    device
-                        .build_input_stream(
-                            config,
-                            move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                                let floats: Vec<f32> =
-                                    data.iter().map(|&s| s as f32 / 32768.0).collect();
-                                let mut mono = Vec::new();
-                                to_mono(&floats, &mut mono);
-                                let mut out = Vec::new();
-                                if let Ok(mut rs) = resampler.lock() {
-                                    rs.process(&mono, &mut out);
-                                }
-                                push_samples(&ring, &out);
-                            },
-                            err_fn,
-                            None,
-                        )
-                        .map_err(|e| e.to_string())
-                }
-                other => Err(format!("unsupported mic sample format: {other:?}")),
-            };
-
-            let stream = match stream_result {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!("[capture] mic build_input_stream failed: {e}");
-                    return;
-                }
-            };
-            if let Err(e) = stream.play() {
-                log::error!("[capture] mic stream play failed: {e:?}");
-                return;
-            }
-            log::info!("[capture] mic capture started ({input_rate} Hz, {channels} ch)");
-
-            while running.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            drop(stream);
-            log::info!("[capture] mic capture stopped");
-        })
-    }
-
-    /// Mixer: every ~100 ms, sum the two 16 kHz mono streams and emit a frame.
-    fn spawn_mixer_thread(
+    /// Mixer+Emitter: every ~100 ms, sum system audio + mic audio and emit.
+    /// Uses max(sys_len, mic_len) so audio flows even if one source is absent
+    /// (e.g. SCK permission denied → only mic; or mic permission not yet granted
+    /// → only system audio).
+    fn spawn_emitter_thread(
         running: Arc<AtomicBool>,
         sys_ring: Ring,
         mic_ring: Ring,
@@ -382,18 +436,14 @@ mod platform {
     ) -> JoinHandle<()> {
         std::thread::spawn(move || {
             let start = Instant::now();
+            let mut emitted_frames = 0_u64;
             while running.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
 
-                let (mut sys, mut mic) = (
-                    sys_ring.lock().ok(),
-                    mic_ring.lock().ok(),
-                );
-                let (Some(sys_q), Some(mic_q)) = (sys.as_mut(), mic.as_mut()) else {
+                let (mut sys_opt, mut mic_opt) = (sys_ring.lock().ok(), mic_ring.lock().ok());
+                let (Some(sys_q), Some(mic_q)) = (sys_opt.as_mut(), mic_opt.as_mut()) else {
                     continue;
                 };
-                // Use max so audio is emitted even if one source is silent/absent
-                // (e.g. no system audio playing, or SCK permission denied).
                 let take = sys_q.len().max(mic_q.len());
                 if take == 0 {
                     continue;
@@ -404,8 +454,18 @@ mod platform {
                     let b = mic_q.pop_front().unwrap_or(0) as i32;
                     pcm.push((a + b).clamp(i16::MIN as i32, i16::MAX as i32) as i16);
                 }
-                drop(sys);
-                drop(mic);
+                drop(sys_opt);
+                drop(mic_opt);
+
+                emitted_frames += 1;
+                if emitted_frames == 1 || emitted_frames % 20 == 0 {
+                    log::info!(
+                        "[capture] emit frame={} samples={} peak={}",
+                        emitted_frames,
+                        pcm.len(),
+                        peak_i16(&pcm)
+                    );
+                }
 
                 let frame = AudioFrame {
                     timestamp_secs: start.elapsed().as_secs_f64(),
@@ -424,6 +484,8 @@ mod platform {
             return Err("capture already running".into());
         }
 
+        IS_RECORDING.store(true, Ordering::Relaxed);
+
         let running = Arc::new(AtomicBool::new(true));
         let sys_ring: Ring = Arc::new(Mutex::new(VecDeque::new()));
         let mic_ring: Ring = Arc::new(Mutex::new(VecDeque::new()));
@@ -431,7 +493,7 @@ mod platform {
         let threads = vec![
             spawn_system_audio_thread(running.clone(), sys_ring.clone()),
             spawn_mic_thread(running.clone(), mic_ring.clone()),
-            spawn_mixer_thread(running.clone(), sys_ring, mic_ring, channel),
+            spawn_emitter_thread(running.clone(), sys_ring, mic_ring, channel),
         ];
 
         *guard = Some(CaptureHandles { running, threads });
@@ -439,6 +501,7 @@ mod platform {
     }
 
     pub fn stop() -> Result<(), String> {
+        IS_RECORDING.store(false, Ordering::Relaxed);
         let handles = {
             let mut guard = CAPTURE.lock().map_err(|_| "capture lock poisoned")?;
             guard.take()

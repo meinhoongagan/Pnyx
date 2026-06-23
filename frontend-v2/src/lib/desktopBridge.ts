@@ -274,7 +274,6 @@ export async function initDesktopBridge(
   // 2. Request notification + calendar + screen-recording permissions eagerly at first launch.
   void requestNotificationPermission()
   void requestCalendarAccess()
-  void requestScreenRecordingAccess()
 
   // 3. Start syncing calendar events (poll: every 30 seconds)
   await syncCalendarEvents()

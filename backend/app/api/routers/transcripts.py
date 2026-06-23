@@ -1332,6 +1332,7 @@ async def generate_notes_with_gemini_background(
                         prompt=prompt,
                         user_email=user_email,
                         json_mode=json_mode,
+                        model_overrides={notes_provider: model_name},
                     )
 
                 pipeline_json = await generate_notes_from_facts(
@@ -1342,6 +1343,7 @@ async def generate_notes_with_gemini_background(
                     llm_fast_fn=_llm_fast,
                     llm_notes_fn=_llm_notes,
                     user_template=user_template,
+                    meeting_id=meeting_id,
                 )
                 if pipeline_json:
                     all_json_data = [pipeline_json]
@@ -2572,3 +2574,40 @@ async def refine_notes(
     except Exception as e:
         logger.error(f"Error in refine_notes: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ── Decision Memory endpoints ─────────────────────────────────────────────────
+
+@router.get("/api/decisions")
+async def search_decisions(
+    query: str,
+    limit: int = 20,
+    current_user=Depends(get_current_user),
+):
+    """
+    Full-text search over all persisted decision records.
+
+    Useful for queries like:
+      "Why did we choose Postgres over MySQL?"
+      "What decisions were made about onboarding?"
+    """
+    if not query or not query.strip():
+        raise HTTPException(status_code=400, detail="query parameter is required")
+    if limit < 1 or limit > 100:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 100")
+
+    results = await db.search_decision_records(query=query.strip(), limit=limit)
+    return {"results": results, "count": len(results)}
+
+
+@router.get("/api/decisions/{meeting_id}")
+async def get_meeting_decisions(
+    meeting_id: str,
+    current_user=Depends(get_current_user),
+):
+    """Return all persisted decision records for a specific meeting."""
+    if not await rbac.can(current_user, "view", meeting_id):
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    results = await db.get_decisions_for_meeting(meeting_id=meeting_id)
+    return {"meeting_id": meeting_id, "decisions": results, "count": len(results)}

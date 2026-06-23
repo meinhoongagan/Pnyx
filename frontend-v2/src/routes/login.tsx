@@ -16,32 +16,65 @@ interface GoogleJWT {
 
 const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
-// Tauri OAuth: WKWebView navigates to Google, which redirects back to http://localhost:3118/login.
-// The token is captured from the URL hash and stored in localStorage (survives app restarts).
-// To use system-browser OAuth instead, create a Desktop app OAuth client in Google Cloud Console
-// and add pnyx://auth as a redirect URI — then swap TAURI_REDIRECT_URI to 'pnyx://auth'.
-const TAURI_REDIRECT_URI = 'http://localhost:3118/login'
+// ── PKCE + loopback OAuth ────────────────────────────────────────────────────
+// Desktop OAuth flow:
+//   1. Start a temporary HTTP server on 127.0.0.1:<random-port> (Rust command)
+//   2. Open system browser: Google OAuth with redirect_uri=http://127.0.0.1:<port>
+//   3. User logs in → Google GETs http://127.0.0.1:<port>?code=...
+//   4. Rust server captures code, emits "oauth://callback" Tauri event, closes
+//   5. Frontend exchanges code for id_token via Google token endpoint
+//
+// Google auto-approves ALL loopback redirect URIs for Desktop app OAuth clients.
+// No Google Cloud Console configuration needed for the redirect URI.
 
-function buildGoogleOAuthUrl() {
+function generateCodeVerifier(): string {
+  const arr = new Uint8Array(32)
+  crypto.getRandomValues(arr)
+  return btoa(String.fromCharCode(...arr)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '')
+}
+
+async function generateCodeChallenge(verifier: string): Promise<string> {
+  const data = new TextEncoder().encode(verifier)
+  const hash = await crypto.subtle.digest('SHA-256', data)
+  return btoa(String.fromCharCode(...new Uint8Array(hash)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '')
+}
+
+function buildOAuthUrl(redirectUri: string, codeChallenge: string, state: string): string {
   const params = new URLSearchParams({
     client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID ?? '',
-    redirect_uri: TAURI_REDIRECT_URI,
-    response_type: 'id_token',
+    redirect_uri: redirectUri,
+    response_type: 'code',
     scope: 'openid email profile',
-    nonce: Math.random().toString(36).slice(2) + Date.now().toString(36),
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
+    state,
+    access_type: 'online',
     prompt: 'select_account',
   })
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`
 }
 
-function extractIdToken(raw: string): string | null {
-  try {
-    const fragment = raw.includes('#') ? raw.split('#')[1] : raw
-    const params = new URLSearchParams(fragment)
-    return params.get('id_token')
-  } catch {
-    return null
+async function exchangeCodeForIdToken(code: string, verifier: string, redirectUri: string): Promise<string> {
+  const resp = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      code,
+      client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID ?? '',
+      client_secret: import.meta.env.VITE_GOOGLE_CLIENT_SECRET ?? '',
+      redirect_uri: redirectUri,
+      grant_type: 'authorization_code',
+      code_verifier: verifier,
+    }),
+  })
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '')
+    throw new Error(`${resp.status}: ${body}`)
   }
+  const data = await resp.json()
+  if (!data.id_token) throw new Error('No id_token in token response')
+  return data.id_token as string
 }
 
 function applyIdToken(idToken: string, navigate: ReturnType<typeof useNavigate>) {
@@ -51,30 +84,103 @@ function applyIdToken(idToken: string, navigate: ReturnType<typeof useNavigate>)
   navigate({ to: '/' })
 }
 
+// ── Component ─────────────────────────────────────────────────────────────────
+
 function LoginPage() {
   const navigate = useNavigate()
   const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
 
-  // Already logged in (token persisted in localStorage) → skip to home
+  // Already logged in → skip to home
   useEffect(() => {
     if (isAuthenticated()) navigate({ to: '/' })
   }, [navigate])
 
-  // Web fallback: id_token arrives in URL hash after redirect
+  // Web fallback: GSI delivers id_token in the URL hash after redirect
   useEffect(() => {
     if (isTauri) return
     const hash = window.location.hash
     if (!hash) return
-    const idToken = extractIdToken(hash)
+    const params = new URLSearchParams(hash.slice(1))
+    const idToken = params.get('id_token')
     if (!idToken) return
     window.history.replaceState(null, '', window.location.pathname)
     try { applyIdToken(idToken, navigate) } catch { setError('Sign-in failed.') }
   }, [navigate])
 
-  function handleTauriSignIn() {
-    // Navigate the WKWebView to Google OAuth; Google redirects back to http://localhost:3118/login
-    // where the hash handler above picks up the id_token and saves it to localStorage.
-    window.location.href = buildGoogleOAuthUrl()
+  // Tauri: listen for the auth code emitted by the loopback server
+  useEffect(() => {
+    if (!isTauri) return
+    let unlisten: (() => void) | null = null
+    let unlistenError: (() => void) | null = null
+
+    import('@tauri-apps/api/event').then(({ listen }) => {
+      listen<string>('oauth://callback', async (event) => {
+        const code = event.payload
+        const verifier = localStorage.getItem('pnyx_oauth_verifier')
+        const redirectUri = localStorage.getItem('pnyx_oauth_redirect_uri') ?? ''
+
+        if (!verifier || !redirectUri) {
+          setError('Session expired — please try again')
+          setLoading(false)
+          return
+        }
+
+        localStorage.removeItem('pnyx_oauth_verifier')
+        localStorage.removeItem('pnyx_oauth_redirect_uri')
+
+        // Bring the Pnyx window to front (user is now in their browser)
+        try {
+          const { getCurrentWindow } = await import('@tauri-apps/api/window')
+          await getCurrentWindow().setFocus()
+        } catch { /* ignore */ }
+
+        try {
+          const idToken = await exchangeCodeForIdToken(code, verifier, redirectUri)
+          applyIdToken(idToken, navigate)
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          console.error('[login] token exchange failed:', msg)
+          setError(`Sign-in failed: ${msg}`)
+          setLoading(false)
+        }
+      }).then(fn => { unlisten = fn })
+
+      listen<string>('oauth://callback-error', (event) => {
+        setError(`Sign-in cancelled: ${event.payload}`)
+        setLoading(false)
+      }).then(fn => { unlistenError = fn })
+    })
+
+    return () => { unlisten?.(); unlistenError?.() }
+  }, [navigate])
+
+  async function handleTauriSignIn() {
+    try {
+      setError(null)
+      setLoading(true)
+
+      const verifier = generateCodeVerifier()
+      const challenge = await generateCodeChallenge(verifier)
+      const state = generateCodeVerifier()
+
+      // Start the loopback callback server
+      const { invoke } = await import('@tauri-apps/api/core')
+      const port = await invoke<number>('start_oauth_listener')
+      const redirectUri = `http://127.0.0.1:${port}`
+
+      // Persist for the token exchange after callback
+      localStorage.setItem('pnyx_oauth_verifier', verifier)
+      localStorage.setItem('pnyx_oauth_redirect_uri', redirectUri)
+
+      const { open } = await import('@tauri-apps/plugin-shell')
+      await open(buildOAuthUrl(redirectUri, challenge, state))
+      // Loading stays true until oauth://callback fires
+    } catch (err) {
+      console.error('[login] OAuth setup failed:', err)
+      setError('Could not start sign-in. Please try again.')
+      setLoading(false)
+    }
   }
 
   function handleDevSignIn() {
@@ -111,11 +217,15 @@ function LoginPage() {
             {isTauri ? (
               <button
                 onClick={handleTauriSignIn}
-                className="flex items-center justify-center gap-3 px-6 py-3 rounded-full font-semibold text-[14px] border-none cursor-pointer transition-opacity hover:opacity-90 w-full"
+                disabled={loading}
+                className="flex items-center justify-center gap-3 px-6 py-3 rounded-full font-semibold text-[14px] border-none cursor-pointer transition-opacity hover:opacity-90 w-full disabled:opacity-50"
                 style={{ background: '#fff', color: '#1a1a1a' }}
               >
-                <GoogleIcon />
-                Sign in with Google
+                {loading ? (
+                  <span style={{ color: '#1a1a1a' }}>Waiting for sign-in…</span>
+                ) : (
+                  <><GoogleIcon />Sign in with Google</>
+                )}
               </button>
             ) : (
               <div className="flex justify-center w-full">
@@ -147,12 +257,6 @@ function LoginPage() {
             Your meeting data stays on your device
           </p>
         </div>
-
-        {!isTauri && (
-          <p className="text-[11px] max-w-[300px]" style={{ color: 'rgba(255,255,255,0.15)' }}>
-            Make sure <code style={{ fontFamily: 'monospace' }}>http://localhost:3118</code> is added to Google Cloud Console → Authorized JavaScript Origins
-          </p>
-        )}
       </div>
     </div>
   )

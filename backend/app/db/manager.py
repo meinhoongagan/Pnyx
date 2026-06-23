@@ -113,7 +113,16 @@ class DatabaseManager:
         if cls._pool is None:
             if db_url:
                 db_url = db_url.strip('"').strip("'")
-            cls._pool = await asyncpg.create_pool(db_url, min_size=5, max_size=20)
+            cls._pool = await asyncpg.create_pool(
+                db_url,
+                min_size=2,
+                max_size=20,
+                # Evict idle connections after 60 s — GCP Cloud SQL / VPC firewalls can
+                # silently drop TCP connections after a few minutes of inactivity.
+                # asyncpg default is 300 s, which is too long for Cloud SQL.
+                max_inactive_connection_lifetime=60.0,
+                command_timeout=60.0,
+            )
             logger.info("✅ Database connection pool initialized")
 
     @classmethod
@@ -170,8 +179,18 @@ class DatabaseManager:
             finally:
                 await conn.close()
         else:
-            async with self.__class__._pool.acquire() as conn:
-                yield conn
+            # Retry once on stale-connection error (pool may hand out a dead socket
+            # if GCP closed the connection before max_inactive_connection_lifetime evicted it)
+            for attempt in range(2):
+                try:
+                    async with self.__class__._pool.acquire() as conn:
+                        yield conn
+                    return
+                except asyncpg.exceptions.ConnectionDoesNotExistError:
+                    if attempt == 0:
+                        logger.warning("[DB] Stale connection from pool — retrying once")
+                    else:
+                        raise
 
     @staticmethod
     def _advisory_lock_key(lock_name: str) -> int:
@@ -3542,5 +3561,117 @@ class DatabaseManager:
                 ORDER BY b.created_at DESC
                 """,
                 user_email,
+            )
+            return [dict(r) for r in rows]
+
+    # ── Decision Memory ───────────────────────────────────────────────────────
+
+    async def save_decision_records(
+        self,
+        meeting_id: str,
+        decisions: List[Dict[str, Any]],
+        meeting_type: str = "general",
+    ) -> None:
+        """
+        Persist decision records for a meeting (idempotent — delete-then-insert).
+
+        Each dict in `decisions` must have: title, content, rationale, evidence,
+        confidence. All other fields are optional.
+
+        Written as a single transaction so a partial failure leaves the table clean.
+        """
+        if not decisions:
+            return
+        async with self._get_connection() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "DELETE FROM decision_records WHERE meeting_id = $1",
+                    meeting_id,
+                )
+                await conn.executemany(
+                    """
+                    INSERT INTO decision_records
+                        (meeting_id, title, content, rationale, evidence,
+                         meeting_type, confidence)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    """,
+                    [
+                        (
+                            meeting_id,
+                            d.get("title", "")[:500],
+                            d.get("content", "")[:2000],
+                            d.get("rationale", "")[:2000],
+                            d.get("evidence", "")[:2000],
+                            meeting_type,
+                            float(d.get("confidence", 0.8)),
+                        )
+                        for d in decisions
+                    ],
+                )
+            logger.info(
+                "[DecisionMemory] Saved %d decision(s) for meeting %s",
+                len(decisions), meeting_id,
+            )
+
+    async def search_decision_records(
+        self,
+        query: str,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """
+        Full-text search over decision records using the GIN-indexed tsvector.
+
+        Returns rows ranked by relevance (ts_rank on title, rationale, content).
+        """
+        if not query or not query.strip():
+            return []
+        async with self._get_connection() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    id::text,
+                    meeting_id,
+                    title,
+                    content,
+                    rationale,
+                    evidence,
+                    meeting_type,
+                    confidence,
+                    created_at,
+                    ts_rank(search_vector, query) AS rank
+                FROM decision_records,
+                     plainto_tsquery('english', $1) query
+                WHERE search_vector @@ query
+                ORDER BY rank DESC
+                LIMIT $2
+                """,
+                query.strip(),
+                limit,
+            )
+            return [dict(r) for r in rows]
+
+    async def get_decisions_for_meeting(
+        self,
+        meeting_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Return all decision records for a specific meeting, newest first."""
+        async with self._get_connection() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    id::text,
+                    meeting_id,
+                    title,
+                    content,
+                    rationale,
+                    evidence,
+                    meeting_type,
+                    confidence,
+                    created_at
+                FROM decision_records
+                WHERE meeting_id = $1
+                ORDER BY created_at DESC
+                """,
+                meeting_id,
             )
             return [dict(r) for r in rows]

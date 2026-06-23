@@ -12,17 +12,19 @@ Both paths converge at:
   3. persona_registry       → look up writing persona for this archetype
   4. synthesizer            → produce final notes with structure + persona + density
 """
+import asyncio
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
 from .extractor import run_extraction_passes
 from .loader import load_from_ai_participant
 from .meeting_type_classifier import classify_meeting_type
-from .models import ClassificationResult, DensityMode, EnrichedStructuredFacts
+from .models import ClassificationResult, DensityMode, EnrichedStructuredFacts, MeetingType
 from .persona_registry import get_persona
 from .segmenter import segment_transcript_by_topic
-from .structure_registry import get_structure
+from .structure_registry import get_structure, inject_secondary_sections
 from .synthesizer import synthesize_notes
+from .validator import validate_facts
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,7 @@ async def generate_notes_from_facts(
     llm_fast_fn: Callable,    # cheap model (Flash/Haiku) for segment + extract + classify
     llm_notes_fn: Callable,   # notes model (Gemini/Claude) for synthesis
     user_template: Optional[str] = None,
+    meeting_id: Optional[str] = None,
 ) -> Optional[str]:
     """
     Full pipeline: structured extraction → meeting type detection → synthesis → notes JSON string.
@@ -55,7 +58,10 @@ async def generate_notes_from_facts(
     if facts is None:
         logger.info("[NotesPipeline] Path B: running batch extraction on transcript")
         segments = await segment_transcript_by_topic(transcript, llm_fast_fn)
-        facts = await run_extraction_passes(segments, llm_fast_fn)
+        facts = await run_extraction_passes(segments, llm_fast_fn, full_transcript=transcript)
+
+    # Validate extracted facts against transcript — strips hallucinated owners/dates
+    facts = validate_facts(facts, transcript)
 
     if not facts.has_enough_to_synthesize():
         logger.warning(
@@ -83,10 +89,30 @@ async def generate_notes_from_facts(
         )
 
         structure = get_structure(classification.meeting_type, classification.subtype)
+        if classification.secondary_types:
+            prev_len = len(structure.sections)
+            structure = inject_secondary_sections(structure, classification.secondary_types)
+            injected = len(structure.sections) - prev_len
+            logger.info(
+                "[NotesPipeline] Secondary types %s → injected %d extra section(s)",
+                [t.value for t in classification.secondary_types],
+                injected,
+            )
         persona   = get_persona(classification.meeting_type, classification.subtype)
         logger.info(
             "[NotesPipeline] Persona=%s | Structure=%d sections",
             persona, len(structure.sections),
+        )
+
+    # Customer entities only render for CUSTOMER-type meetings
+    if classification and classification.meeting_type != MeetingType.CUSTOMER:
+        from dataclasses import replace as _replace
+        facts = _replace(
+            facts,
+            customer_pains=[],
+            customer_objections=[],
+            buying_signals=[],
+            feature_requests=[],
         )
 
     # ── Synthesis ─────────────────────────────────────────────────────────────
@@ -111,7 +137,40 @@ async def generate_notes_from_facts(
             classification.subtype_key if classification else "n/a",
             len(result),
         )
+        # Fire-and-forget: persist decisions for long-term retrieval
+        if facts.decisions and meeting_id:
+            asyncio.create_task(
+                _save_decisions_bg(
+                    meeting_id=meeting_id,
+                    decisions=facts.decisions,
+                    meeting_type=classification.type_key if classification else "general",
+                )
+            )
     else:
         logger.warning("[NotesPipeline] synthesize_notes returned None")
 
     return result
+
+
+async def _save_decisions_bg(
+    meeting_id: str,
+    decisions: list,
+    meeting_type: str,
+) -> None:
+    """Background task: persist decision records — non-blocking, failure is logged only."""
+    try:
+        from app.db.manager import DatabaseManager
+        db = DatabaseManager()
+        decision_dicts = [
+            {
+                "title": d.title,
+                "content": d.content,
+                "rationale": d.rationale,
+                "evidence": d.evidence,
+                "confidence": d.confidence,
+            }
+            for d in decisions
+        ]
+        await db.save_decision_records(meeting_id, decision_dicts, meeting_type)
+    except Exception:
+        logger.exception("[DecisionMemory] Background save failed for meeting %s", meeting_id)

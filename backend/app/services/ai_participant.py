@@ -70,6 +70,46 @@ logger = logging.getLogger(__name__)
 
 SYSTEM_HOST_SKILLS: Dict[str, str] = load_system_skill_templates()
 CORE_EVENT_TYPES = {"decision_candidate", "open_discussion"}
+
+# Per-event confidence floor in Advisor role (P3).
+# Higher than global min_confidence to prevent speculative action items
+# and low-evidence decisions from surfacing as card interventions.
+_ADVISOR_EVENT_THRESHOLDS: Dict[str, float] = {
+    "follow_up_needed": 0.85,
+    "decision_candidate": 0.75,
+    "ai_recommendation": 0.70,
+    "risk_signal": 0.72,
+    "ai_insight": 0.72,
+    "open_discussion": 0.65,
+}
+
+# Source type labels for HostSuggestion.source_type (P4).
+_EVENT_SOURCE_TYPES: Dict[str, str] = {
+    "decision_candidate": "explicit_meeting_fact",
+    "follow_up_needed": "explicit_meeting_fact",
+    "open_discussion": "explicit_meeting_fact",
+    "risk_signal": "explicit_meeting_fact",
+    "tradeoff_warning": "explicit_meeting_fact",
+    "priority_conflict": "explicit_meeting_fact",
+    "stakeholder_risk": "explicit_meeting_fact",
+    "ai_recommendation": "ai_recommendation",
+    "ai_insight": "ai_recommendation",
+}
+
+# Commitment language — required for add_action_item (P1/P5).
+COMMITMENT_LANGUAGE_RE = re.compile(
+    r"("
+    r"\bI'?ll\b|\bI will\b|\bwe'?ll\b|\bwe will\b|"
+    r"\blet'?s\b|\bcan you\b|\bcould you\b|\bwill you\b|"
+    r"\byou'?ll\b|\byou will\b|\byou should\b|\byou need to\b|"
+    r"\bowner is\b|\bassigned to\b|\bdue by\b|\bdue on\b|\bby end of\b|"
+    r"\btake this\b|\bi'?ll take\b|\bi can take\b|\blet me\b|\bi'?ll handle\b|"
+    r"\baction for\b|\bi'?ll own\b|\byou own\b|"
+    r"करूंगा|करूंगी|करेंगे|करेगा|करेगी|मैं करूंगा|हम करेंगे|लेता हूं|लेती हूं"
+    r")",
+    re.IGNORECASE,
+)
+
 BEHAVIOR_CATEGORY_ALIASES = {
     "decision_candidate": {"decision_candidate", "decision", "decisions"},
     "open_discussion": {
@@ -80,6 +120,7 @@ BEHAVIOR_CATEGORY_ALIASES = {
         "discussions",
     },
     "follow_up_needed": {"follow_up_needed", "action_item", "action_items"},
+    "ai_recommendation": {"ai_recommendation", "recommendation", "recommendations"},
     "risk_signal": {"risk_signal", "key_insight", "insight", "insights"},
     "ai_insight": {"ai_insight", "key_insight", "insight", "insights"},
 }
@@ -641,12 +682,22 @@ class AIParticipantEngine:
             ctx: RunContext[AIParticipantEngine],
             owner: str,
             task: str,
+            commitment_quote: str,
             due_date: Optional[str] = None,
             why: str = "",
             depends_on: str = "",
         ) -> str:
-            """Record a specific task assigned to a participant.
-            why: reason this task was created — what decision or discussion triggered it.
+            """Record a task that someone explicitly committed to during the meeting.
+
+            REQUIRED: commitment_quote — copy the exact transcript sentence(s) where
+            someone committed to this task. Examples:
+              "I'll send the report by Friday"
+              "Can you review the PR before the sprint ends?"
+              "Let's assign the design to Priya"
+            The quote MUST contain explicit commitment language. If you cannot find such
+            a quote in the transcript, use add_recommendation() instead.
+
+            why: what decision or discussion triggered this task.
             depends_on: what must happen first before this task can start.
             """
             engine = ctx.deps
@@ -658,6 +709,25 @@ class AIParticipantEngine:
                 return "FAILURE: Action item task is empty."
             if engine._has_similar_host_item("follow_up_needed", f"Action for {owner}", task):
                 return f"SKIP: Action item '{task}' is already recorded."
+
+            # Validate commitment language against the specific triggering quote,
+            # NOT the rolling transcript window. This prevents an earlier unrelated
+            # commitment from vouching for a speculative action item added later.
+            evidence_text = (commitment_quote or "").strip()
+            if not evidence_text:
+                return (
+                    f"SKIP: No commitment_quote provided for '{task}'. "
+                    "Quote the exact transcript line where someone committed. "
+                    "If no such line exists, use add_recommendation() instead."
+                )
+            if not COMMITMENT_LANGUAGE_RE.search(evidence_text):
+                return (
+                    f"SKIP: commitment_quote does not contain commitment language: "
+                    f"'{evidence_text[:120]}'. "
+                    "Required: 'I will', 'I'll', 'we'll', 'can you', 'let's assign', "
+                    "'owner is', 'due by', or equivalent. "
+                    "If nobody committed, use add_recommendation() instead."
+                )
 
             content_parts = [f"**Task**: {task}", f"**Due**: {due_date or 'TBD'}"]
             if why:
@@ -671,11 +741,13 @@ class AIParticipantEngine:
                 "content": "\n".join(content_parts),
                 "confidence": 0.9,
                 "priority": "high",
+                "source_excerpt": commitment_quote[:300] if commitment_quote else None,
                 "metadata": {
                     "owner": owner,
                     "due_date": due_date,
                     "why": why,
                     "depends_on": depends_on,
+                    "commitment_quote": commitment_quote,
                 },
             }
             suggestion = engine._build_host_suggestion(event)
@@ -817,6 +889,51 @@ class AIParticipantEngine:
                 engine._temp_suggestions.append(suggestion)
                 return f"SUCCESS: Recorded metric: {metric} = {value}"
             return "FAILURE: Metric did not meet requirements."
+
+        @self.agent.tool
+        async def add_recommendation(
+            ctx: RunContext[AIParticipantEngine],
+            title: str,
+            content: str,
+            rationale: str = "",
+            confidence: float = 0.75,
+        ) -> str:
+            """Record a suggestion or recommended next step that was discussed in the meeting
+            but NOT explicitly committed to by any participant.
+
+            Use this instead of add_action_item when:
+            - Someone suggested what should be done but did not commit ('we should', 'it would help if')
+            - The group discussed a potential direction without deciding
+            - You see a clear implied follow-up but no one said 'I will' or 'can you'
+
+            rationale: why this recommendation was raised — what problem or decision prompted it.
+            DO NOT use for explicit commitments — use add_action_item for those.
+            """
+            engine = ctx.deps
+            title = await engine._ensure_english_text(title, preserve_markdown=False)
+            content = await engine._ensure_english_text(content, preserve_markdown=False)
+            rationale = await engine._ensure_english_text(rationale, preserve_markdown=False)
+            if not content.strip():
+                return "FAILURE: Recommendation content is empty."
+            if engine._has_similar_host_item("ai_recommendation", title, content):
+                return "SKIP: This recommendation was recently recorded."
+
+            content_parts = [content]
+            if rationale:
+                content_parts.append(f"**Rationale**: {rationale}")
+
+            event = {
+                "event_type": "ai_recommendation",
+                "title": title or "Recommendation",
+                "content": "\n".join(content_parts),
+                "confidence": max(0.55, min(0.95, float(confidence))),
+                "priority": "medium",
+            }
+            suggestion = engine._build_host_suggestion(event)
+            if suggestion:
+                engine._temp_suggestions.append(suggestion)
+                return f"SUCCESS: Recorded recommendation: {title}"
+            return "FAILURE: Recommendation did not meet confidence threshold."
 
     async def _get_pydantic_ai_model(self):
         """Helper to return a pydantic-ai model instance based on current config."""
@@ -1540,8 +1657,9 @@ Rules:
 - If no action is needed, simply finish your turn without calling any tools.
 - Do NOT suggest events for topics or decisions that are already in the "Already Pinned Decisions/Topics" or "Recently Suggested" lists. This includes the same idea reworded, paraphrased, translated, or expressed at a different level of detail. If the new transcript only restates, confirms, or elaborates an already-pinned decision, do nothing — only emit a NEW item if the meeting has reached a clearly NEW decision/topic the lists do not yet cover.
 - Call `add_decision` whenever participants make an explicit commitment, a clearly agreed choice, or a final resolution. Do not skip a real decision because the wording is informal.
-- If a direction is "unclear", "conflicted", or "unresolved", DO NOT use `add_decision`. Instead, use `add_action_item` to record it as a follow-up or `add_discussion` to mark it as unresolved.
-- Use `add_action_item` for specific tasks, unowned follow-ups, or resolving unclear points. These will be shown directly in the UI.
+- If a direction is "unclear", "conflicted", or "unresolved", DO NOT use `add_decision`. Instead, use `add_discussion` to mark it as unresolved, or `add_recommendation` if a potential next step was discussed.
+- **ACTION ITEMS — strict eligibility**: Only call `add_action_item` when you can quote the exact transcript sentence where someone committed. You MUST provide `commitment_quote` — a verbatim copy of the transcript line(s) that show the commitment: "I'll send the report", "Can you review this?", "Let's assign this to Rahul", etc. The tool validates the quote directly — a commitment from a different sentence earlier in the meeting cannot vouch for an unrelated task. If the tool returns SKIP, accept it and do not retry with a different quote.
+- **RECOMMENDATIONS vs ACTION ITEMS**: When the group discussed what should happen but no one committed — use `add_recommendation`. This captures the suggestion without falsely presenting it as an assigned task. "We should investigate this", "Maybe Gagan could look at this by Friday" — these are recommendations, not commitments.
 - Use `add_discussion` for unresolved questions/debates that need more airtime. Include `position_a`/`position_b` if two clear sides exist, and `stakes` if you can identify what is at risk.
 - Use `add_risk` for operational risks, blockers, concerns, or deadline threats. Set `severity` (low/medium/high/critical) and `mitigation` if one was proposed.
 - Use `add_observation` for strategic or meta-observations (meeting drift, participation imbalance, process quality). Do NOT use it for operational risks.
@@ -1566,10 +1684,17 @@ TRANSCRIPT
             return None
 
         confidence = float(event.get("confidence") or 0.0)
-        threshold = float(
-            self._host_policy.event_threshold_overrides.get(event_type)
-            or self._host_policy.min_confidence
-        )
+        # P3: In Advisor role, apply per-event-type confidence floors before
+        # falling through to the global min_confidence from policy.
+        policy_override = self._host_policy.event_threshold_overrides.get(event_type)
+        if policy_override is not None:
+            threshold = float(policy_override)
+        elif self._host_policy.role_mode == HostRoleMode.ADVISOR:
+            threshold = _ADVISOR_EVENT_THRESHOLDS.get(
+                event_type, self._host_policy.min_confidence
+            )
+        else:
+            threshold = float(self._host_policy.min_confidence)
         if confidence < threshold:
             return None
 
@@ -1580,6 +1705,10 @@ TRANSCRIPT
         if self._should_suppress_meta_open_discussion(event_type, title, content):
             return None
 
+        # P4: Tag source_type so downstream (synthesis, UI) can distinguish
+        # explicit meeting facts from AI-generated recommendations.
+        source_type = _EVENT_SOURCE_TYPES.get(event_type, "ai_recommendation")
+
         return HostSuggestion(
             id=str(uuid.uuid4()),
             event_type=event_type,
@@ -1587,6 +1716,7 @@ TRANSCRIPT
             content=content,
             confidence=round(confidence, 2),
             timestamp=datetime.utcnow().isoformat(),
+            source_type=source_type,
             source_excerpt=event.get("source_excerpt"),
             metadata={"priority": event.get("priority", "medium")},
         )
@@ -1714,6 +1844,12 @@ TRANSCRIPT
         priority = str((suggestion.metadata or {}).get("priority") or "medium").lower()
 
         if role == HostRoleMode.ADVISOR:
+            # P3: Advisor mode applies per-event confidence floors before deciding
+            # whether to push an intervention card. Items already passed the suggestion
+            # gate (_build_host_suggestion) but the intervention gate is stricter.
+            intervention_floor = _ADVISOR_EVENT_THRESHOLDS.get(event_type, 0.75)
+            if confidence < intervention_floor:
+                return False
             return event_type in CORE_EVENT_TYPES or priority == "high"
 
         if role == HostRoleMode.FACILITATOR:

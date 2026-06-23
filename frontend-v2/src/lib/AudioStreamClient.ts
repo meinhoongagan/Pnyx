@@ -56,6 +56,8 @@ export interface StreamingCallbacks {
       segment_finalize_latency_seconds?: number;
       boundary_score?: number;
       stability_breakdown?: Record<string, number>;
+      speaker?: string;
+      speaker_id?: number;
     }
   ) => void;
   onError?: (error: Error, code?: string) => void;
@@ -130,9 +132,8 @@ export class AudioStreamClient {
     this.recordingStartTime = 0; // Will be set after AudioContext creation
     this.isDesktopCapture = false;
 
-    // Desktop (Tauri) path: capture system audio + mic natively in Rust.
-    // Skips getUserMedia / AudioContext / AudioWorklet entirely; the
-    // WebSocket/reconnect/queue/heartbeat layer below is reused unchanged.
+    // Desktop (Tauri) path: capture system audio natively in Rust.
+    // Skips getUserMedia / AudioContext / AudioWorklet entirely.
     if (isDesktop()) {
       await this.startDesktopCapture();
       return;
@@ -142,21 +143,29 @@ export class AudioStreamClient {
       console.log('[AudioStream] Starting pipeline...');
 
       // 1. Get microphone access
-      // sampleRate: 16000 aligns with TenVAD's strict 16kHz requirement.
-      // Browsers that support it will capture at this rate natively;
-      // others will silently ignore it and the AudioContext resampling path acts as fallback.
+      // echoCancellation MUST be off: when the AudioContext output routes back to
+      // the speakers (even at gain=0), Chrome's echo canceller treats all mic
+      // input as "echo" and cancels it → produces rms=0 silence.
       this.mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
+          echoCancellation: false,
+          noiseSuppression: false,
           autoGainControl: true,
           channelCount: 1,
-          sampleRate: 16000,
         }
       });
 
+      const track = this.mediaStream.getAudioTracks()[0];
+      console.log(`[AudioStream] Mic: "${track?.label}" muted=${track?.muted} state=${track?.readyState}`);
+
       // 2. Setup Audio Context & Worklet
       this.audioContext = new AudioContext();
+      // Chrome may start AudioContext in "suspended" state when there's no direct
+      // user gesture in the same call stack. Resume immediately so the AudioWorklet
+      // process() method fires from the first audio frame.
+      if (this.audioContext.state === 'suspended') {
+        await this.audioContext.resume();
+      }
       await this.audioContext.audioWorklet.addModule('/audio-processor.worklet.js');
 
       // Track recording start time using AudioContext.currentTime (hardware-synced)
@@ -173,9 +182,6 @@ export class AudioStreamClient {
         'audio-stream-processor',
         { processorOptions: { sampleRate: this.audioContext.sampleRate } }
       );
-      this.silentMonitorGain = this.audioContext.createGain();
-      this.silentMonitorGain.gain.value = 0;
-
       // 5. Handle audio data
       this.audioWorklet.port.onmessage = (event) => {
         const audioChunk = event.data as ArrayBuffer;
@@ -190,9 +196,10 @@ export class AudioStreamClient {
         this.sendOrQueuePcm(new Int16Array(audioChunk), timestamp);
       };
 
+      // Connect mic → worklet only. Do NOT connect to destination: routing audio
+      // back to the speakers (even at gain=0) confuses Chrome's echo canceller
+      // and causes it to zero out all mic samples.
       this.mediaStreamSource.connect(this.audioWorklet);
-      this.audioWorklet.connect(this.silentMonitorGain);
-      this.silentMonitorGain.connect(this.audioContext.destination);
       this.isStreaming = true;
       this.startAudioWatchdog();
       console.log('[AudioStream] ✅ Streaming started');
@@ -242,8 +249,8 @@ export class AudioStreamClient {
   }
 
   /**
-   * Desktop capture path (Tauri). Rust captures system audio + mic, resamples
-   * to 16 kHz mono Int16, sums them, and emits AudioFrames over a Channel.
+   * Desktop capture path (Tauri). Rust captures system audio, resamples it to
+   * 16 kHz mono Int16, and emits AudioFrames over a Channel.
    * Those frames feed the exact same send/queue path the AudioWorklet uses on
    * web — only the PCM *source* differs. The WebSocket reconnect/heartbeat/queue
    * machinery below is identical to the web path.
@@ -253,7 +260,7 @@ export class AudioStreamClient {
     this.isDesktopCapture = true;
 
     // Lazy-load the Tauri core API so the web bundle never evaluates it.
-    const { Channel, invoke } = await import(/* @vite-ignore */ '@tauri-apps/api/core');
+    const { Channel, invoke } = await import('@tauri-apps/api/core');
 
     // Defensively stop any previously stuck capture before starting a new one.
     // If the app crashed or navigated away mid-recording, the Rust CAPTURE mutex
@@ -273,9 +280,10 @@ export class AudioStreamClient {
         // Drop frames while stopped or user-paused (desktop has no AudioContext
         // to suspend, so pausing == not forwarding captured audio).
         if (!this.isStreaming || this.userPaused) return;
+        const pcm = Int16Array.from(frame.pcm || []);
         // frame.timestamp_secs is seconds-since-capture-start from a Rust
         // monotonic clock — same units as the web AudioContext timestamp.
-        this.sendOrQueuePcm(Int16Array.from(frame.pcm), frame.timestamp_secs);
+        this.sendOrQueuePcm(pcm, frame.timestamp_secs);
       };
 
       await invoke('start_system_capture', { channel });
@@ -456,6 +464,8 @@ export class AudioStreamClient {
                 segment_finalize_latency_seconds: data.segment_finalize_latency_seconds,
                 boundary_score: data.boundary_score,
                 stability_breakdown: data.stability_breakdown,
+                speaker: data.speaker,
+                speaker_id: data.speaker_id,
               }
             );
           }
@@ -514,7 +524,7 @@ export class AudioStreamClient {
     // 0. Desktop: stop native capture FIRST so no more frames are emitted.
     if (this.isDesktopCapture) {
       try {
-        const { invoke } = await import(/* @vite-ignore */ '@tauri-apps/api/core');
+        const { invoke } = await import('@tauri-apps/api/core');
         await invoke('stop_system_capture');
         console.log('[AudioStream] ✅ Native capture stopped');
       } catch (error) {

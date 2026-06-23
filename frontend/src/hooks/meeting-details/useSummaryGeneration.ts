@@ -28,6 +28,7 @@ interface UseSummaryGenerationProps {
   modelConfig: ModelConfig;
   isModelConfigLoading: boolean;
   selectedTemplate: string;
+  userTemplate?: string;
   onMeetingUpdated?: () => Promise<void>;
   updateMeetingTitle: (title: string) => void;
   setAiSummary: (summary: Summary | null) => void;
@@ -40,6 +41,7 @@ export function useSummaryGeneration({
   modelConfig,
   isModelConfigLoading,
   selectedTemplate,
+  userTemplate,
   onMeetingUpdated,
   updateMeetingTitle,
   setAiSummary,
@@ -130,18 +132,28 @@ export function useSummaryGeneration({
           : '';
 
         // Use the new /meetings/{id}/generate-notes endpoint which uses Gemini
+        // When user has a custom template, use "standard_meeting" as template_id
+        // (synthesizer ignores it when user_template is provided)
+        const effectiveTemplateId = (userTemplate && selectedTemplate === 'custom')
+          ? 'standard_meeting'
+          : selectedTemplate;
+
+        const body: Record<string, unknown> = {
+          meeting_id: meeting.id,
+          template_id: effectiveTemplateId,
+          model: modelConfig.provider === 'gemini' ? 'gemini' : modelConfig.provider,
+          model_name: modelConfig.model || 'gemini-3.5-flash',
+          custom_context: customPrompt || '',
+          prefer_diarized_transcript: preferDiarizedTranscript,
+          transcript: explicitTranscript,
+        };
+        if (userTemplate) {
+          body.user_template = userTemplate;
+        }
+
         const response = await authFetch(`/meetings/${meeting.id}/generate-notes`, {
           method: 'POST',
-          // headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            meeting_id: meeting.id,
-            template_id: selectedTemplate,
-            model: modelConfig.provider === 'gemini' ? 'gemini' : modelConfig.provider,
-            model_name: modelConfig.model || 'gemini-3.5-flash',
-            custom_context: customPrompt || '',  // Add context from user input
-            prefer_diarized_transcript: preferDiarizedTranscript,
-            transcript: explicitTranscript,
-          })
+          body: JSON.stringify(body),
         });
 
         if (!response.ok) {

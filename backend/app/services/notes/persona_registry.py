@@ -15,7 +15,8 @@ PERSONAS: Dict[Tuple[MeetingType, MeetingSubtype], str] = {
     (MeetingType.PLANNING, MeetingSubtype.SPRINT):        "engineering_manager",
     (MeetingType.PLANNING, MeetingSubtype.ROADMAP):       "chief_of_staff",
     (MeetingType.STATUS_REVIEW, MeetingSubtype.NONE):     "program_manager",
-    (MeetingType.STRATEGY_DECISION, MeetingSubtype.NONE): "founder",
+    (MeetingType.STRATEGY_DECISION, MeetingSubtype.NONE):    "founder",
+    (MeetingType.ARCHITECTURE_DECISION, MeetingSubtype.NONE): "staff_engineer",
     (MeetingType.CUSTOMER, MeetingSubtype.DISCOVERY):     "product_researcher",
     (MeetingType.CUSTOMER, MeetingSubtype.SALES):         "account_executive",
     (MeetingType.PEOPLE, MeetingSubtype.ONE_ON_ONE):      "manager",
@@ -45,6 +46,13 @@ PERSONA_DESCRIPTIONS: Dict[str, str] = {
         "Write like a program manager tracking what's on-track and what isn't. "
         "Every milestone has a status. Every blocker has an owner and an ETA. "
         "Changes to scope or timeline are called out explicitly with a reason. "
+        "Style note only — do not drop any fact, metric, or action item from the facts block."
+    ),
+    "staff_engineer": (
+        "Write like a staff engineer documenting an architecture decision. "
+        "The problem and constraints are stated precisely — no vague requirements. "
+        "Options are named and compared on concrete dimensions (latency, cost, ops burden, risk). "
+        "The decision names the specific reason it won, backed by numbers or benchmarks if stated. "
         "Style note only — do not drop any fact, metric, or action item from the facts block."
     ),
     "founder": (

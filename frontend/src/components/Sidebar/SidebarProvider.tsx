@@ -331,13 +331,16 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       try {
-        const response = await authFetch(`/get-summary/${meetingId}`);
-        if (!response.ok) {
-          // If 202, it's still processing. If error (400/500), it's failed.
-          if (response.status !== 202) {
-            // Handle fetch error as potential failure if not 202
-            // But usually backend returns JSON even on error
-          }
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
+        let response: Response;
+        try {
+          response = await authFetch(`/get-summary/${meetingId}`, { signal: controller.signal });
+        } finally {
+          clearTimeout(timeoutId);
+        }
+        if (!response.ok && response.status !== 202) {
+          // non-202 non-ok → treat as failure
         }
 
         const result = await response.json();

@@ -20,6 +20,93 @@ use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
+use tauri_plugin_notification::NotificationExt;
+
+// ── CoreAudio mic-in-use detection ──────────────────────────────────────────
+// We check kAudioDevicePropertyDeviceIsRunningSomewhere on the default input
+// device.  If another process is recording audio (e.g. Google Meet, Zoom),
+// this returns non-zero.  This is how Granola knows a meeting *started* (mic
+// active) vs the user merely browsing to meet.google.com.
+
+#[allow(non_upper_case_globals)]
+const kAudioObjectSystemObject: u32 = 1;
+#[allow(non_upper_case_globals)]
+const kAudioObjectPropertyScopeGlobal: u32 = 0x676C_6F62; // 'glob'
+#[allow(non_upper_case_globals)]
+const kAudioObjectPropertyElementMain: u32 = 0;
+#[allow(non_upper_case_globals)]
+const kAudioHardwarePropertyDefaultInputDevice: u32 = 0x6449_6E20; // 'dIn '
+#[allow(non_upper_case_globals)]
+const kAudioDevicePropertyDeviceIsRunningSomewhere: u32 = 0x676F_6E65; // 'gone'
+
+#[repr(C)]
+struct AudioObjectPropertyAddress {
+    m_selector: u32,
+    m_scope: u32,
+    m_element: u32,
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+extern "C" {
+    fn AudioObjectGetPropertyData(
+        in_object_id: u32,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const std::ffi::c_void,
+        io_data_size: *mut u32,
+        out_data: *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+/// Returns true if the default microphone is actively being used by ANY process.
+fn is_microphone_active() -> bool {
+    // If Pnyx itself is recording, ignore mic activity to prevent self-detection.
+    if crate::audio_capture::is_recording() {
+        return false;
+    }
+
+    let addr = AudioObjectPropertyAddress {
+        m_selector: kAudioHardwarePropertyDefaultInputDevice,
+        m_scope: kAudioObjectPropertyScopeGlobal,
+        m_element: kAudioObjectPropertyElementMain,
+    };
+    let mut device_id: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let err = unsafe {
+        AudioObjectGetPropertyData(
+            kAudioObjectSystemObject,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut device_id as *mut u32 as *mut _,
+        )
+    };
+    if err != 0 || device_id == 0 {
+        log::warn!("[meeting_detector] CoreAudio get default input device failed: err={} id={}", err, device_id);
+        return false;
+    }
+
+    let addr = AudioObjectPropertyAddress {
+        m_selector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+        m_scope: kAudioObjectPropertyScopeGlobal,
+        m_element: kAudioObjectPropertyElementMain,
+    };
+    let mut running: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let err = unsafe {
+        AudioObjectGetPropertyData(
+            device_id,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut running as *mut u32 as *mut _,
+        )
+    };
+    log::info!("[meeting_detector] mic IsRunningSomewhere: device={} running={} err={}", device_id, running, err);
+    err == 0 && running != 0
+}
 
 // Screen Recording access — available macOS 10.15+.
 // Required so kCGWindowName is not redacted for windows owned by other processes.
@@ -65,38 +152,48 @@ const MEETING_TITLE_KEYWORDS: &[(&str, &str)] = &[
     ("GoToMeeting", "GoToMeeting"),
 ];
 
+/// Returns true if a window title looks like a browser search results page rather
+/// than an actual meeting page.  Prevents "google meet - Google Search" from matching
+/// the "Google Meet" keyword.
+fn is_search_page(title: &str) -> bool {
+    let t = title.to_lowercase();
+    t.ends_with("- google search")
+        || t.ends_with("- bing")
+        || t.ends_with("| bing")
+        || t.ends_with("- yahoo")
+        || t.contains("google search")
+        || t.contains("search results")
+        || t.contains("duckduckgo")
+        || t.ends_with("- search")
+}
+
 /// State shared with the polling loop.
 struct DetectorState {
-    /// Bundle IDs (native apps) or window-title keys we've already notified about.
-    notified: HashSet<String>,
+    /// Whether we've already notified about the current mic-active session.
+    /// Resets to false when the mic goes idle (meeting ended).
+    mic_meeting_notified: bool,
+    /// Bundle IDs we've already notified about for native apps (Zoom, Teams, etc.).
+    /// Cleared when the app quits so we re-notify if it's reopened.
+    notified_native: HashSet<String>,
     /// Bundle IDs that were already running when Pnyx launched (don't notify on startup).
     pre_existing: HashSet<String>,
 }
 
-/// Must be called from the main thread — macOS rejects permission dialogs from background threads.
+/// Log Screen Recording status for diagnostics.  We do NOT auto-request permission
+/// here because on macOS 26 (Tahoe) the preflight API always returns false for newly
+/// built binaries even when the toggle is ON in System Settings — calling
+/// CGRequestScreenCaptureAccess() in that state opens System Settings on every launch.
 ///
-/// On macOS 26 (Tahoe) CGPreflightScreenCaptureAccess() returns `true` even when
-/// kCGWindowName access is not yet granted — the old API changed meaning. We use
-/// SCShareableContent::get() from ScreenCaptureKit, which is the modern canonical
-/// trigger for the Screen Recording permission dialog on macOS 13+.
+/// The meeting detector works without Screen Recording:
+///   • NSWorkspace (native apps) — always available, no permission
+///   • CoreAudio mic detection — always available, no permission
+///   • Window titles (CGWindowList) — optional enhancement; empty when permission denied
 pub fn ensure_screen_recording_permission() {
-    let preflight = unsafe { CGPreflightScreenCaptureAccess() };
-    log::info!("[meeting_detector] screen recording preflight (legacy): {}", preflight);
-
-    // ScreenCaptureKit get() is the correct modern API to trigger the permission dialog.
-    // It blocks briefly, fails with an error if permission is denied, and — critically —
-    // always registers the app in System Settings > Screen Recording.
-    use screencapturekit::prelude::SCShareableContent;
-    match SCShareableContent::get() {
-        Ok(_) => {
-            log::info!("[meeting_detector] SCShareableContent::get() succeeded — screen recording granted");
-        }
-        Err(e) => {
-            log::warn!("[meeting_detector] SCShareableContent::get() failed ({e:?}) — screen recording denied or not yet requested");
-            // Also try the legacy API in case SCK dialog was suppressed.
-            unsafe { CGRequestScreenCaptureAccess() };
-        }
-    }
+    let granted = unsafe { CGPreflightScreenCaptureAccess() };
+    log::info!("[meeting_detector] screen recording preflight: {} (window-title detection {})",
+        granted,
+        if granted { "active" } else { "disabled — mic-based detection still works" },
+    );
 }
 
 /// Open the Screen Recording section of System Settings (for UI guidance when permission is denied).
@@ -109,13 +206,27 @@ pub fn open_screen_recording_settings() {
         .spawn();
 }
 
+/// Fire a native macOS notification and emit the Tauri event to the frontend.
+/// Sending from Rust is reliable even before the JS bridge finishes initialising.
+fn notify_and_emit(handle: &AppHandle, meeting: DetectedMeeting) {
+    let body = format!("Looks like you're in a {} meeting", meeting.source);
+    let _ = handle
+        .notification()
+        .builder()
+        .title("Pnyx")
+        .body(&body)
+        .show();
+    let _ = handle.emit("meeting://detected", meeting);
+}
+
 pub fn start_meeting_detection(handle: AppHandle) {
     std::thread::spawn(move || {
         // Seed pre-existing apps so we don't fire for apps already open at launch.
         let pre_existing = snapshot_running_bundle_ids();
 
         let state = Arc::new(Mutex::new(DetectorState {
-            notified: HashSet::new(),
+            mic_meeting_notified: false,
+            notified_native: HashSet::new(),
             pre_existing,
         }));
 
@@ -130,6 +241,7 @@ pub fn start_meeting_detection(handle: AppHandle) {
 
 fn check_and_emit(handle: &AppHandle, state: &Arc<Mutex<DetectorState>>) {
     // ── Surface 1: NSWorkspace running apps ─────────────────────────────────
+    // Catches Zoom, Teams, Webex the instant they launch. No permissions needed.
     let running = snapshot_running_bundle_ids();
 
     for (bundle_id, display_name) in MEETING_APPS {
@@ -137,77 +249,79 @@ fn check_and_emit(handle: &AppHandle, state: &Arc<Mutex<DetectorState>>) {
         if !running.contains(&bundle_id) {
             continue;
         }
-
         let mut st = state.lock().unwrap();
-        if st.pre_existing.contains(&bundle_id) || st.notified.contains(&bundle_id) {
+        if st.pre_existing.contains(&bundle_id) || st.notified_native.contains(&bundle_id) {
             continue;
         }
-        st.notified.insert(bundle_id.clone());
+        st.notified_native.insert(bundle_id.clone());
         drop(st);
 
-        let _ = handle.emit(
-            "meeting://detected",
-            DetectedMeeting {
-                source: display_name.to_string(),
-                app_name: display_name.to_string(),
-                window_title: String::new(),
-            },
-        );
+        notify_and_emit(handle, DetectedMeeting {
+            source: display_name.to_string(),
+            app_name: display_name.to_string(),
+            window_title: String::new(),
+        });
     }
-
-    // Forget pre-existing entries for apps that are no longer running
-    // so if the user quits and re-opens Zoom we notify again.
     {
         let mut st = state.lock().unwrap();
         st.pre_existing.retain(|id| running.contains(id));
-        // Also clear notified entries for apps that stopped running.
-        st.notified.retain(|id| running.contains(id));
+        // Clear when the native app quits so we re-notify if they reopen it.
+        st.notified_native.retain(|id| running.contains(id.as_str()));
     }
 
-    // ── Surface 2: CGWindowList title scan ──────────────────────────────────
-    let window_titles = scan_window_titles();
+    // ── Surface 2: Mic activity (primary browser-meeting signal) ─────────────
+    // On macOS 26, CGWindowList titles are unavailable (Screen Recording permission
+    // broken in TCC for unsigned/frequently-rebuilt binaries).  CoreAudio mic
+    // detection works without any permission and matches Granola's approach:
+    // notification fires when the microphone becomes active (i.e. you joined the call),
+    // not when you're merely browsing to meet.google.com.
+    //
+    // Window title scanning still runs as an optional enhancement — if Screen Recording
+    // is ever available it gives a more specific source name ("Google Meet" vs generic).
+    let mic_active = is_microphone_active();
 
-    for title in &window_titles {
+    let st = state.lock().unwrap();
+    let was_notified = st.mic_meeting_notified;
+    drop(st);
+
+    if mic_active && !was_notified {
+        // Try to identify meeting type from window titles (may return empty on macOS 26).
+        let source = identify_meeting_source();
+        log::info!("[meeting_detector] mic became active — meeting detected, source={:?}", source);
+
+        let mut st = state.lock().unwrap();
+        st.mic_meeting_notified = true;
+        drop(st);
+
+        notify_and_emit(handle, DetectedMeeting {
+            source: source.clone(),
+            app_name: source,
+            window_title: String::new(),
+        });
+    } else if !mic_active && was_notified {
+        // Mic went idle → meeting ended.  Reset so next meeting triggers a fresh notification.
+        log::info!("[meeting_detector] mic went idle — resetting meeting state");
+        let mut st = state.lock().unwrap();
+        st.mic_meeting_notified = false;
+    }
+}
+
+/// Try to identify the meeting source from visible window titles.
+/// Returns a display name like "Google Meet" or "a meeting" if unavailable.
+fn identify_meeting_source() -> String {
+    let titles = scan_window_titles();
+    for title in &titles {
+        if is_search_page(title) {
+            continue;
+        }
         for (keyword, source_name) in MEETING_TITLE_KEYWORDS {
-            if !title.to_lowercase().contains(&keyword.to_lowercase()) {
-                continue;
+            if title.to_lowercase().contains(&keyword.to_lowercase()) {
+                return source_name.to_string();
             }
-
-            let key = format!("window::{}", source_name);
-            let mut st = state.lock().unwrap();
-            if st.notified.contains(&key) {
-                continue;
-            }
-            st.notified.insert(key);
-            drop(st);
-
-            let _ = handle.emit(
-                "meeting://detected",
-                DetectedMeeting {
-                    source: source_name.to_string(),
-                    app_name: source_name.to_string(),
-                    window_title: title.clone(),
-                },
-            );
-            break;
         }
     }
-
-    // Clear stale window-title notifications when the windows disappear.
-    {
-        let mut st = state.lock().unwrap();
-        st.notified.retain(|key| {
-            if !key.starts_with("window::") {
-                return true;
-            }
-            let source = &key["window::".len()..];
-            window_titles.iter().any(|t| {
-                MEETING_TITLE_KEYWORDS
-                    .iter()
-                    .any(|(kw, sn)| *sn == source && t.to_lowercase().contains(&kw.to_lowercase()))
-            })
-        });
-    }
+    // Screen Recording not available — use generic label
+    "a meeting".to_string()
 }
 
 /// Returns the set of bundle IDs for all currently running applications.
@@ -321,22 +435,14 @@ pub fn check_active_meetings() -> Vec<DetectedMeeting> {
         }
     }
 
-    // CGWindowList check
-    let titles = scan_window_titles();
-    let mut seen_sources: HashSet<&str> = HashSet::new();
-    for title in &titles {
-        for (keyword, source_name) in MEETING_TITLE_KEYWORDS {
-            if title.to_lowercase().contains(&keyword.to_lowercase())
-                && !seen_sources.contains(source_name)
-            {
-                seen_sources.insert(source_name);
-                detected.push(DetectedMeeting {
-                    source: source_name.to_string(),
-                    app_name: source_name.to_string(),
-                    window_title: title.clone(),
-                });
-            }
-        }
+    // Mic-based detection (same logic as the background poll).
+    if is_microphone_active() {
+        let source = identify_meeting_source();
+        detected.push(DetectedMeeting {
+            source: source.clone(),
+            app_name: source,
+            window_title: String::new(),
+        });
     }
 
     detected

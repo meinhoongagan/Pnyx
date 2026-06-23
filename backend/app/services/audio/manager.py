@@ -503,6 +503,11 @@ class StreamingTranscriptionManager:
         # Convert bytes to numpy array
         audio_samples = np.frombuffer(audio_data, dtype=np.int16)
 
+        # Temporary amplitude diagnostic — remove once transcription is confirmed working
+        rms = float(np.sqrt(np.mean(audio_samples.astype(np.float32) ** 2)))
+        peak = int(np.max(np.abs(audio_samples)))
+        logger.info(f"[AudioDiag] chunk={len(audio_data)}B rms={rms:.1f} peak={peak} (silence<100, speech>800)")
+
         # Check for speech — offload to thread so numpy+VAD C-ext doesn't block the event loop.
         is_speech = await asyncio.to_thread(self.vad.is_speech, audio_samples)
         self.recent_speech_flags.append(1 if is_speech else 0)

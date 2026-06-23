@@ -2,11 +2,19 @@ import { useState, useRef, useEffect, useCallback } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import { ChevronDown, ChevronUp, Send, Square, Mic, AlertCircle } from 'lucide-react'
 import { cn } from '@/lib/cn'
-import { streamText, WS_URL } from '@/lib/api'
+import { api, streamText, WS_URL } from '@/lib/api'
 import { AudioStreamClient, type StreamingCallbacks } from '@/lib/AudioStreamClient'
 import { setTrayState } from '@/lib/desktopBridge'
 
-interface TranscriptLine { text: string; partial: boolean; timestamp: number }
+interface TranscriptLine {
+  text: string
+  partial: boolean
+  timestamp: number
+  speaker?: string
+  audio_start_time?: number
+  audio_end_time?: number
+  duration?: number
+}
 
 interface InsightCard {
   id: string
@@ -42,6 +50,12 @@ function mapPriority(p: string): InsightCard['kind'] {
   if (p === 'high') return 'Risk'
   if (p === 'medium') return 'Action Item'
   return 'Open Question'
+}
+
+const SPEAKER_PALETTE = ['#7d6bff', '#3b9eff', '#ff9f0a', '#30d158', '#ff6b6b', '#bf5af2']
+function speakerColor(speaker: string): string {
+  const n = parseInt(speaker.replace(/\D/g, '') || '0', 10)
+  return SPEAKER_PALETTE[n % SPEAKER_PALETTE.length]
 }
 
 export function RecordingPage() {
@@ -80,10 +94,18 @@ export function RecordingPage() {
         return [...withoutPartial, { text, partial: true, timestamp: Date.now() }]
       })
     },
-    onFinal: (text) => {
+    onFinal: (text, _confidence, _reason, timing, metadata) => {
       setTranscript(prev => {
         const withoutPartial = prev.filter(l => !l.partial)
-        return [...withoutPartial, { text, partial: false, timestamp: Date.now() }]
+        return [...withoutPartial, {
+          text,
+          partial: false,
+          timestamp: Date.now(),
+          speaker: metadata?.speaker,
+          audio_start_time: timing?.start,
+          audio_end_time: timing?.end,
+          duration: timing?.duration,
+        }]
       })
     },
     onHostSuggestion: (s) => {
@@ -159,8 +181,28 @@ export function RecordingPage() {
     setTrayState('processing')
     await clientRef.current?.stop()
     clientRef.current = null
-    setTrayState('idle')
     const mid = meetingIdRef.current
+    const finalTranscript = transcript.filter(l => !l.partial && l.text.trim())
+    if (mid && finalTranscript.length > 0) {
+      try {
+        await api.post('/save-transcript', {
+          meeting_id: mid,
+          session_id: mid,
+          meeting_title: 'Live Meeting',
+          transcripts: finalTranscript.map((line, index) => ({
+            id: `${mid}-${index}-${line.timestamp}`,
+            text: line.text,
+            timestamp: new Date(line.timestamp).toISOString(),
+            audio_start_time: line.audio_start_time,
+            audio_end_time: line.audio_end_time,
+            duration: line.duration,
+          })),
+        })
+      } catch (saveError) {
+        console.warn('[RecordingPage] Failed to save transcript before navigation:', saveError)
+      }
+    }
+    setTrayState('idle')
     if (mid) {
       navigate({ to: '/meeting/$meetingId', params: { meetingId: mid } })
     } else {
@@ -265,9 +307,14 @@ export function RecordingPage() {
                 </div>
               ) : (
                 transcript.map((line, i) => (
-                  <p key={i} className={cn('text-[14px] leading-relaxed', line.partial && 'opacity-40')}>
-                    {line.text}
-                  </p>
+                  <div key={i} className={cn('flex flex-col gap-[2px]', line.partial && 'opacity-40')}>
+                    {line.speaker && (
+                      <span className="text-[11px] font-medium uppercase tracking-wide" style={{ color: speakerColor(line.speaker) }}>
+                        {line.speaker}
+                      </span>
+                    )}
+                    <p className="text-[14px] leading-relaxed">{line.text}</p>
+                  </div>
                 ))
               )}
               <div ref={transcriptEndRef} />

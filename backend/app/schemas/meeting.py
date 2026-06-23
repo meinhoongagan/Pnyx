@@ -59,6 +59,7 @@ class GenerateNotesRequest(BaseModel):
     audio_url: str = ""  # Optional signed/public URL override for model ingestion
     max_audio_minutes: int = 120  # Safety cap for long recordings
     prefer_diarized_transcript: bool = True
+    user_template: Optional[str] = None  # Custom notes structure defined by the user
 
 
 class RefineNotesRequest(BaseModel):

@@ -28,8 +28,13 @@ _MEETING_TYPE_DESCRIPTIONS = {
         "existing work is being assessed, not new work being planned"
     ),
     "strategy_decision": (
-        "Product strategy, make-or-buy, major direction choice, prioritization, "
-        "architecture review, technical design decision, roadmap tradeoff"
+        "Product strategy, make-or-buy, major business direction choice, prioritization, "
+        "roadmap tradeoff — high-level decisions about what to build or where to go"
+    ),
+    "architecture_decision": (
+        "Technical architecture review, system design decision, infrastructure choice, "
+        "migration planning, scalability or latency tradeoffs, implementation approach — "
+        "engineering-level decisions about how to build something"
     ),
     "customer": (
         "Customer discovery, user interview, customer success call, sales demo, "
@@ -47,6 +52,12 @@ _MEETING_TYPE_DESCRIPTIONS = {
         "All-hands, town hall, cross-functional sync, alignment meeting, "
         "or any meeting that does not clearly fit another category"
     ),
+    "exploration": (
+        "Testing, investigating, brainstorming, product ideation, feature evaluation, "
+        "tool comparison, bug investigation, prototype review, latency testing, "
+        "research discussion, working session, or any meeting where participants are "
+        "observing behavior, thinking aloud, or evaluating options — with NO final decision made"
+    ),
 }
 
 # Valid subtypes per type (controls validation, not prompt generation)
@@ -54,10 +65,12 @@ _TYPE_SUBTYPES: dict = {
     "planning":            ["okr", "sprint", "roadmap"],
     "customer":            ["discovery", "sales"],
     "people":              ["one_on_one", "hiring", "retrospective"],
-    "status_review":       ["none"],
-    "strategy_decision":   ["none"],
-    "incident_postmortem": ["none"],
-    "general":             ["none"],
+    "status_review":          ["none"],
+    "strategy_decision":      ["none"],
+    "architecture_decision":  ["none"],
+    "incident_postmortem":    ["none"],
+    "general":                ["none"],
+    "exploration":            ["none"],
 }
 
 _TYPE_MAP  = {t.value: t for t in MeetingType}
@@ -78,10 +91,17 @@ SUBTYPE OPTIONS (only for types that have them):
 KEYWORD SIGNALS (use as hints, not absolute rules):
   planning           → objective, okr, goal, target, quarter, roadmap, milestone, sprint, capacity, backlog
   status_review      → progress, blocked, eta, delivered, timeline, on track, at risk
-  strategy_decision  → strategy, tradeoff, build vs buy, architecture, make-or-buy, prioritization
+  strategy_decision      → strategy, build vs buy, make-or-buy, prioritization, roadmap tradeoff
+  architecture_decision  → architecture, system design, infrastructure, scalability, latency, cost, migration, technical tradeoff, implementation approach, monolith, microservices, database, API design
   customer           → pain point, workflow, interview, feedback, demo, deal, pipeline, prospect, client
   people             → 1:1, performance, career, hiring, candidate, retro, retrospective, review
   incident_postmortem→ outage, incident, downtime, root cause, severity, postmortem, TTD, TTM
+  exploration        → testing, investigating, latency, transcription test, brainstorm, ideation, evaluation, prototype, working session, tool comparison, bug investigation, thinking aloud, observations, research
+
+EXPLORATION RULE: classify as exploration when the transcript is dominated by observations,
+experiments, and questions with NO strong decision signal (no "we decided", "we'll go with",
+"agreed to", "the plan is"). If in doubt between exploration and general, prefer exploration
+when there are zero committed decisions.
 
   subtype okr          → quarterly, annual, objective, key result, OKR, KR
   subtype sprint       → sprint, velocity, story points, capacity
@@ -103,8 +123,11 @@ Pick the BEST matching type and subtype for the PRIMARY purpose.
 If the type is status_review, strategy_decision, incident_postmortem, or general → set subtype = "none".
 If ambiguous → use "general" with subtype "none" and confidence ≤ 0.65.
 
+Also list up to 2 secondary types if the meeting clearly spans multiple purposes
+(e.g. an architecture review that also involves planning). Leave secondary_types empty if not applicable.
+
 Return ONLY valid JSON, no prose:
-{{"meeting_type": "<type>", "subtype": "<subtype>", "confidence": <0.0-1.0>}}
+{{"meeting_type": "<type>", "subtype": "<subtype>", "secondary_types": [], "confidence": <0.0-1.0>}}
 """
 
 
@@ -157,9 +180,17 @@ async def classify_meeting_type(
         if subtype_str not in valid:
             subtype_str = "none"
 
+        # Parse secondary types (max 2, exclude primary)
+        raw_secondary = data.get("secondary_types") or []
+        secondary_types = [
+            _TYPE_MAP[s] for s in raw_secondary
+            if isinstance(s, str) and s in _TYPE_MAP and s != type_str
+        ][:2]
+
         result = ClassificationResult(
             meeting_type=_TYPE_MAP[type_str],
             subtype=_SUB_MAP.get(subtype_str, MeetingSubtype.NONE),
+            secondary_types=secondary_types,
             confidence=confidence,
         )
         logger.info(
