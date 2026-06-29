@@ -58,7 +58,21 @@ async def generate_notes_from_facts(
     if facts is None:
         logger.info("[NotesPipeline] Path B: running batch extraction on transcript")
         segments = await segment_transcript_by_topic(transcript, llm_fast_fn)
-        facts = await run_extraction_passes(segments, llm_fast_fn, full_transcript=transcript)
+
+        # Run extraction and classification in parallel — they both only need the
+        # segments/transcript and are independent. This saves one full sequential round.
+        do_classify = not user_template and template_id == "auto"
+        if do_classify:
+            facts, _early_classification = await asyncio.gather(
+                run_extraction_passes(segments, llm_fast_fn, full_transcript=transcript),
+                classify_meeting_type(transcript=transcript, topic_segments=segments, llm_fast_fn=llm_fast_fn),
+            )
+        else:
+            facts = await run_extraction_passes(segments, llm_fast_fn, full_transcript=transcript)
+            _early_classification = None
+    else:
+        do_classify = not user_template and template_id == "auto"
+        _early_classification = None
 
     # Validate extracted facts against transcript — strips hallucinated owners/dates
     facts = validate_facts(facts, transcript)
@@ -77,15 +91,29 @@ async def generate_notes_from_facts(
     persona = ""
     density = DensityMode.DENSE  # default; future: allow caller to pass this
 
-    if not user_template and template_id == "auto":
-        classification = await classify_meeting_type(
-            transcript=transcript,
-            topic_segments=facts.topic_segments,
-            llm_fast_fn=llm_fast_fn,
+    if do_classify:
+        # Reuse the early classification if we ran it in parallel above; otherwise run now
+        # (Path A case where extraction was skipped but classification is still needed)
+        if _early_classification is not None:
+            classification = _early_classification
+        else:
+            classification = await classify_meeting_type(
+                transcript=transcript,
+                topic_segments=facts.topic_segments,
+                llm_fast_fn=llm_fast_fn,
+            )
+
+        secondary_str = (
+            ", ".join(t.value for t in classification.secondary_types)
+            if classification.secondary_types else "none"
         )
         logger.info(
-            "[NotesPipeline] Detected: %s / %s (confidence=%.2f)",
-            classification.type_key, classification.subtype_key, classification.confidence,
+            "🏷️  [Classification] primary=%s/%s conf=%.0f%%  |  secondary=%s conf_sec=%.0f%%",
+            classification.type_key,
+            classification.subtype_key,
+            classification.confidence * 100,
+            secondary_str,
+            classification.confidence_secondary * 100,
         )
 
         structure = get_structure(classification.meeting_type, classification.subtype)
@@ -94,11 +122,9 @@ async def generate_notes_from_facts(
             structure = inject_secondary_sections(structure, classification.secondary_types)
             injected = len(structure.sections) - prev_len
             logger.info(
-                "[NotesPipeline] Secondary types %s → injected %d extra section(s)",
-                [t.value for t in classification.secondary_types],
-                injected,
+                "[NotesPipeline] Secondary sections injected: %d", injected,
             )
-        persona   = get_persona(classification.meeting_type, classification.subtype)
+        persona = get_persona(classification.meeting_type, classification.subtype)
         logger.info(
             "[NotesPipeline] Persona=%s | Structure=%d sections",
             persona, len(structure.sections),

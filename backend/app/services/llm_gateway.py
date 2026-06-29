@@ -246,7 +246,8 @@ class _CircuitBreaker:
 # any of these at runtime with LLM_CHAIN_<TASK> (comma-separated) or the global
 # LLM_PROVIDER_CHAIN.
 _DEFAULT_CHAINS: Dict[str, List[str]] = {
-    "notes": ["gemini", "openai"],
+    "notes": ["gemini", "openai"],           # synthesis — gemini-2.0-flash primary, gpt-4o-mini fallback
+    "notes_extract": ["openai", "gemini"],  # extraction passes — gpt-4o-mini primary, Gemini fallback
     "chat": ["gemini", "openai"],
     "reformulate": ["gemini", "openai"],
     "refine": ["gemini", "openai"],
@@ -376,6 +377,8 @@ class LLMGateway:
                         max_tokens=max_tokens,
                         json_mode=json_mode,
                         gemini_config=gemini_config,
+                        _task=task,
+                        _user_email=user_email or "system",
                     ),
                     timeout=self.timeout,
                 )
@@ -501,7 +504,14 @@ class LLMGateway:
         max_tokens: Optional[int],
         json_mode: bool,
         gemini_config: Optional[Dict[str, Any]],
+        _task: str = "",
+        _user_email: str = "system",
     ) -> str:
+        try:
+            from .posthog_analytics import track_llm_call
+        except ImportError:
+            track_llm_call = None  # type: ignore[assignment]
+
         if provider == "gemini":
             config: Dict[str, Any] = dict(gemini_config or {})
             if system:
@@ -512,9 +522,17 @@ class LLMGateway:
                 config.setdefault("max_output_tokens", max_tokens)
             if json_mode:
                 config.setdefault("response_mime_type", "application/json")
-            return await generate_content_text_async(
+            text = await generate_content_text_async(
                 api_key=api_key, model=model, contents=prompt, config=config
             )
+            # Gemini wrapper doesn't expose usage; estimate from character count
+            if track_llm_call and _task:
+                input_tok = len(prompt) // 4
+                output_tok = len(text) // 4
+                track_llm_call(task=_task, provider=provider, model=model,
+                                input_tokens=input_tok, output_tokens=output_tok,
+                                user_email=_user_email)
+            return text
 
         if provider in ("openai", "groq"):
             client = (
@@ -535,6 +553,11 @@ class LLMGateway:
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
             resp = await client.chat.completions.create(**kwargs)
+            if track_llm_call and _task and resp.usage:
+                track_llm_call(task=_task, provider=provider, model=model,
+                                input_tokens=resp.usage.prompt_tokens,
+                                output_tokens=resp.usage.completion_tokens,
+                                user_email=_user_email)
             return resp.choices[0].message.content or ""
 
         if provider in ("claude", "anthropic"):
@@ -549,6 +572,11 @@ class LLMGateway:
                 system=sys_prompt or None,
                 messages=[{"role": "user", "content": prompt}],
             )
+            if track_llm_call and _task and resp.usage:
+                track_llm_call(task=_task, provider=provider, model=model,
+                                input_tokens=resp.usage.input_tokens,
+                                output_tokens=resp.usage.output_tokens,
+                                user_email=_user_email)
             return "".join(getattr(b, "text", "") or "" for b in resp.content)
 
         raise LLMError(f"Unknown provider '{provider}'")

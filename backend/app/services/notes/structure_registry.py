@@ -214,32 +214,115 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
     ]),
 
     # ── CUSTOMER: DISCOVERY ───────────────────────────────────────────────────
+    # Evidence-first: every section is conditional except Customer Profile and Core Problem.
+    # Do not create a section because the template lists it — create it only when the
+    # transcript contains supporting evidence for that signal type.
     (MeetingType.CUSTOMER, MeetingSubtype.DISCOVERY): NoteStructure(sections=[
         NoteSection(
             title="Customer Profile",
             instruction="[Who was interviewed — company, role, context. 1-2 sentences.]",
         ),
         NoteSection(
-            title="Key Pain Points",
-            instruction="- [Pain point] — Severity: [High / Med / Low]",
+            title="Core Problem",
+            instruction=(
+                "[The customer's primary problem — their words, not your interpretation. 1-2 sentences.]"
+            ),
+        ),
+        NoteSection(
+            title="Pain Points",
+            instruction=(
+                "- [Pain point]\n"
+                "  Frequency: [how often — e.g. '2-3x per week', 'every release cycle', 'daily']\n"
+                "  Impact: [cost in time, rework, trust, revenue, or repeated decisions]\n"
+                "  *(Use Severity: [High/Med/Low] only when frequency and impact cannot be inferred from the transcript.)*"
+            ),
         ),
         NoteSection(
             title="Current Workflow",
-            instruction="[How they solve this today — tools, steps, workarounds]",
+            instruction=(
+                "INCLUDE ONLY when the customer described how work currently happens.\n"
+                "Omit entirely if the customer did not explain their existing process.\n"
+                "- Existing tools: [list]\n"
+                "- Current process: [how they work today]\n"
+                "- Manual workarounds: [what they do by hand]\n"
+                "- Source of truth: [where information lives today]"
+            ),
             required=False,
+            omit_if_empty=True,
         ),
         NoteSection(
-            title="Insights",
-            instruction="- [Non-obvious finding from the conversation]",
+            title="Desired Outcomes",
+            instruction=(
+                "INCLUDE ONLY when the customer explicitly stated an outcome they want.\n"
+                "Omit entirely if no desired outcome was stated.\n"
+                "- [Specific outcome — their words where possible]"
+            ),
+            required=False,
+            omit_if_empty=True,
+        ),
+        NoteSection(
+            title="Trust Concerns",
+            instruction=(
+                "INCLUDE ONLY when the customer discussed: trust, reliability, hallucinations, "
+                "accuracy, auditability, citations, verification, or correctness.\n"
+                "Trigger examples: \"One wrong answer and nobody will trust it.\" / "
+                "\"Accuracy matters more than features.\"\n"
+                "Omit entirely if none of these topics appeared.\n"
+                "- [Concern] — [quote or close paraphrase]"
+            ),
+            required=False,
+            omit_if_empty=True,
         ),
         NoteSection(
             title="Product Signals",
-            instruction="- [Feature gap or specific request] — [how often this came up]",
+            instruction=(
+                "INCLUDE ONLY when one or more of the following is present:\n"
+                "  • Explicit feature request\n"
+                "  • Strong workflow request\n"
+                "  • Repeated pain tied to a specific solution\n"
+                "  • Clear statement of desired outcome tied to the product\n"
+                "Trigger examples: \"I want to ask why we stopped supporting an integration.\" / "
+                "\"A decision timeline would be useful.\" / \"Search is painful.\"\n"
+                "Do NOT include for generic complaints without a product angle.\n"
+                "Omit entirely if no qualifying signal is present.\n"
+                "- [Feature or workflow request] — [evidence: quote or paraphrase]"
+            ),
             required=False,
+            omit_if_empty=True,
+        ),
+        NoteSection(
+            title="Buying Signals",
+            instruction=(
+                "INCLUDE ONLY when one or more of the following is present:\n"
+                "  • Explicit willingness to pay\n"
+                "  • Budget or pricing discussion\n"
+                "  • Procurement or vendor evaluation\n"
+                "  • Evaluation criteria stated\n"
+                "  • Urgency to adopt\n"
+                "  • Comparison with current tools as part of a purchase decision\n"
+                "Trigger examples: \"We would happily pay if this worked.\" / "
+                "\"Accuracy is the deciding factor.\" / \"We're evaluating alternatives.\"\n"
+                "Omit entirely if no buying signal is present.\n"
+                "- [Signal] — [evidence: quote or paraphrase]"
+            ),
+            required=False,
+            omit_if_empty=True,
+        ),
+        NoteSection(
+            title="Competitive Signals",
+            instruction=(
+                "INCLUDE ONLY when a specific competitor was named or clearly described.\n"
+                "Omit entirely if no competitor was discussed.\n"
+                "- **[Competitor]**: does well — [what] | does poorly — [what]"
+            ),
+            required=False,
+            omit_if_empty=True,
         ),
         NoteSection(
             title="Follow-ups",
             instruction="- **[Owner]** — [task] (add `— by <date>` only if a specific deadline was explicitly stated in the meeting)",
+            required=False,
+            omit_if_empty=True,
         ),
     ]),
 
@@ -449,9 +532,12 @@ NOTE_STRUCTURES: Dict[Tuple[MeetingType, MeetingSubtype], NoteStructure] = {
         NoteSection(
             title="Observations",
             instruction=(
-                "For each thing participants actually saw, heard, or experienced — NO inferences.\n"
-                "**Observation**: [paraphrase of what was directly said or seen — transcript only]\n"
-                "**Evidence**: [exact quote or specific example from transcript]\n\n"
+                "Write each observation as a NUMBERED LIST ITEM. "
+                "Separate every item with a blank line. Format:\n\n"
+                "1. **Observation**: [paraphrase of what was directly said or seen — transcript only]\n"
+                "   **Evidence**: [exact quote or specific example from transcript]\n\n"
+                "2. **Observation**: [next observation]\n"
+                "   **Evidence**: [quote]\n\n"
                 "FORBIDDEN in this section: causes, consequences, business impact, collaboration "
                 "barriers, accessibility concerns, preparation issues, recommendations, solutions, "
                 "'should' statements, or anything the participants did NOT explicitly say."

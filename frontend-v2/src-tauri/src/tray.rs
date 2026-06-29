@@ -119,6 +119,10 @@ pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
                             w.show().ok();
                             w.set_focus().ok();
                         }
+                        // Tell the frontend this was a plain "Open Pnyx" click,
+                        // not a meeting selection — so it can navigate home instead
+                        // of staying on whichever route it was last on.
+                        app.emit("tray://open-app", ()).ok();
                     }
                     "quit" => app.exit(0),
                     _ => {}

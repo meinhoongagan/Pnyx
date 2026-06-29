@@ -1157,6 +1157,7 @@ async def websocket_streaming_audio(
         active_connections[session_id] = 0
     active_connections[session_id] += 1
     runtime_stats = _ensure_runtime_stats(session_id)
+    _ws_alive = True  # set False in finally so in-flight create_task() AI tasks don't send after close
     metadata_patch_buffer = {}
     streaming_credit_usage = {
         "pending_cost": 0,
@@ -1614,6 +1615,8 @@ async def websocket_streaming_audio(
             "updated_at": updated_at,
         }
 
+        if not _ws_alive:
+            return
         await websocket.send_json(payload)
         logger.info(
             "[AIParticipant] Alert published session=%s meeting=%s reason=%s confidence=%.2f updated_at=%s insight=%s",
@@ -1642,6 +1645,8 @@ async def websocket_streaming_audio(
     async def _publish_ai_host_suggestion_payload(
         suggestion: Dict[str, Any], ai_stats: Optional[Dict[str, Any]] = None
     ) -> None:
+        if not _ws_alive:
+            return
         payload = dict(suggestion or {})
         payload["type"] = "ai_host_suggestion"
         await websocket.send_json(payload)
@@ -1666,6 +1671,8 @@ async def websocket_streaming_audio(
         event_ts: str,
         ai_stats: Optional[Dict[str, Any]] = None,
     ) -> None:
+        if not _ws_alive:
+            return
         payload = dict(intervention or {})
         payload["type"] = "ai_host_intervention"
         await websocket.send_json(payload)
@@ -1688,6 +1695,8 @@ async def websocket_streaming_audio(
     async def _publish_ai_host_state_delta_payload(
         state_delta: Dict[str, Any], ai_stats: Optional[Dict[str, Any]] = None
     ) -> None:
+        if not _ws_alive:
+            return
         payload = {
             "type": "ai_host_state_delta",
             "state": state_delta or {},
@@ -2504,6 +2513,7 @@ async def websocket_streaming_audio(
         logger.error(f"[Streaming] Error in receiver loop {session_id}: {e}")
 
     finally:
+        _ws_alive = False
         monitor_task.cancel()
         metrics_task.cancel()
         runtime_stats["last_disconnect_at"] = datetime.utcnow().isoformat()
@@ -2517,6 +2527,18 @@ async def websocket_streaming_audio(
                 await current_mgr.cleanup()
             except Exception as rt_err:
                 logger.warning("[Realtime] cleanup error: %s", rt_err)
+            try:
+                from services.posthog_analytics import track_transcription_processed
+                _mgr_stats = current_mgr.get_stats()
+                _duration = _mgr_stats.get("audio_seconds_streamed", 0.0)
+                if _duration > 0:
+                    track_transcription_processed(
+                        user_email=user_email or "system",
+                        duration_secs=_duration,
+                        meeting_id=active_meeting_id or "",
+                    )
+            except Exception:
+                pass
 
         # Final metadata flush
         if metadata_patch_buffer:

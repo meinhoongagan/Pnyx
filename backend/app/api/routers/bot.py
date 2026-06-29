@@ -11,6 +11,7 @@ Endpoints:
 """
 
 import logging
+import os
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -93,6 +94,8 @@ async def invite_bot(
     current_user: User = Depends(get_current_user),
 ):
     """Spawn a Recall.ai bot into a meeting."""
+    if os.getenv("RECALL_BOT_ENABLED", "false").lower() != "true":
+        raise HTTPException(status_code=503, detail="Bot feature is currently disabled.")
     await _require_meeting_access(meeting_id, current_user)
     manager = _get_manager()
     result = await manager.spawn_bot(

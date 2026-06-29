@@ -690,7 +690,7 @@ class StreamingTranscriptionManager:
                 window_bytes,
                 "auto",  # Auto-detect language
                 prompt,
-                True,  # translate_to_english=True
+                False,  # transcribe in original language (no translation)
             )
 
             provider_name = getattr(
@@ -1280,7 +1280,7 @@ class StreamingTranscriptionManager:
                 remaining_bytes,
                 "auto",
                 self.last_final_text[-100:] if self.last_final_text else None,
-                True,
+                False,  # transcribe in original language (no translation)
             )
 
             if result["text"]:

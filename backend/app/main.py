@@ -60,6 +60,7 @@ try:
         # payments,  # v1: disabled — Razorpay not configured, re-enable when billing is needed
         bot,
         health_deep,
+        notes_events,
     )
 except ImportError:
     from api.routers import (
@@ -78,6 +79,7 @@ except ImportError:
         # payments,  # v1: disabled — Razorpay not configured, re-enable when billing is needed
         bot,
         health_deep,
+        notes_events,
     )
 
 app = FastAPI(
@@ -193,6 +195,7 @@ app.include_router(credits.router)
 # app.include_router(payments.router)  # v1: disabled
 app.include_router(bot.router)
 app.include_router(health_deep.router)
+app.include_router(notes_events.router, tags=["Notes"])
 
 
 @app.on_event("startup")

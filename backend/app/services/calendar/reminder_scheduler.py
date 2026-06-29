@@ -265,6 +265,9 @@ class CalendarReminderScheduler:
             logger.error(f"[Reaper] Error in reaper loop: {e}")
 
     async def _auto_join_bots(self):
+        if os.getenv("RECALL_BOT_ENABLED", "false").lower() != "true":
+            return  # Bot disabled for internal rollout — set RECALL_BOT_ENABLED=true to re-enable
+
         due = await self.db.get_due_auto_join_events()
         if due:
             logger.info(f"[CalendarReminder] Due auto-join events this cycle: {len(due)}")

@@ -15,5 +15,7 @@
     <string>Pnyx records your microphone to transcribe meetings.</string>
     <key>NSUserNotificationUsageDescription</key>
     <string>Pnyx sends reminders when your meetings are about to start.</string>
+    <key>NSUserNotificationAlertStyle</key>
+    <string>alert</string>
 </dict>
 </plist>

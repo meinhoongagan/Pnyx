@@ -8,6 +8,7 @@ import os
 import asyncio
 import tempfile
 import re
+import time
 from pathlib import Path
 
 try:
@@ -778,6 +779,8 @@ async def generate_notes_with_gemini_background(
                 if inferred and inferred not in names:
                     names.append(inferred)
         return names, emails
+
+    _notes_start_ms = time.monotonic() * 1000
 
     try:
         calendar_event_context = await db.get_calendar_event_context_for_meeting(
@@ -1620,6 +1623,23 @@ async def generate_notes_with_gemini_background(
             metadata=metadata,
         )
 
+        try:
+            from services.posthog_analytics import track_notes_generated
+            _input_est = len(full_transcript_text) // 4
+            _output_est = len(markdown_output) // 4
+            track_notes_generated(
+                meeting_id=meeting_id,
+                user_email=user_email,
+                model=model_name or GEMINI_DEFAULT_MODEL,
+                input_tokens=_input_est,
+                output_tokens=_output_est,
+                duration_ms=time.monotonic() * 1000 - _notes_start_ms,
+                meeting_type=metadata.get("notes_prompt_version", "unknown"),
+                success=True,
+            )
+        except Exception:
+            pass
+
         # 7. Calendar post-processing hooks: recap email + optional writeback.
         try:
             settings = await db.get_calendar_automation_settings(user_email)
@@ -1742,6 +1762,19 @@ async def generate_notes_with_gemini_background(
 
     except Exception as e:
         logger.error(f"Failed to generate notes: {e}", exc_info=True)
+        try:
+            from services.posthog_analytics import track_notes_generated
+            track_notes_generated(
+                meeting_id=meeting_id,
+                user_email=user_email,
+                model=GEMINI_DEFAULT_MODEL,
+                input_tokens=0,
+                output_tokens=0,
+                duration_ms=time.monotonic() * 1000 - _notes_start_ms,
+                success=False,
+            )
+        except Exception:
+            pass
         # Update process to failed
         try:
             await db.update_process(
@@ -2243,6 +2276,26 @@ async def save_transcript(
                     )
 
             if skip_post_finalize:
+                # The WS close path already called finalize_recording, but it fired
+                # _trigger_notes_generation BEFORE this save-transcript arrived, so
+                # has_transcript_segments() returned False and notes were skipped.
+                # Transcript is in DB now — queue the notes task directly.
+                try:
+                    try:
+                        from ...tasks.generate_notes import generate_meeting_notes_task
+                    except (ImportError, ValueError):
+                        from tasks.generate_notes import generate_meeting_notes_task
+                    generate_meeting_notes_task.delay(
+                        meeting_id=meeting_id,
+                        user_email=current_user.email,
+                        source="live_meeting",
+                    )
+                    logger.info(
+                        "📝 Queued notes task for live meeting %s (post-save, session was finalizing)",
+                        meeting_id,
+                    )
+                except Exception as notes_err:
+                    logger.warning("Could not queue notes task for %s: %s", meeting_id, notes_err)
                 return {
                     "message": "Transcript saved successfully",
                     "meeting_id": meeting_id,
@@ -2331,6 +2384,10 @@ async def get_summary(meeting_id: str, current_user: User = Depends(get_current_
             transformed_data["MeetingName"] = summary_data.get("MeetingName", "")
             if "markdown" in summary_data:
                 transformed_data["markdown"] = summary_data["markdown"]
+
+            # Classification metadata — always expose so UI can show type/confidence/secondary
+            if "_meta" in summary_data:
+                transformed_data["_meta"] = summary_data["_meta"]
 
             # Map backend sections
             section_mapping = {}

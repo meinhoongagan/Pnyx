@@ -1,8 +1,9 @@
 import { useState, useRef } from 'react'
 import { useNavigate } from '@tanstack/react-router'
-import { Upload, Send, X, FileAudio } from 'lucide-react'
+import { Upload, X, FileAudio } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, streamText } from '@/lib/api'
+import { api } from '@/lib/api'
+import { useRecording } from '@/contexts/RecordingContext'
 
 function useNextCalendarEvent() {
   return useQuery({
@@ -16,31 +17,15 @@ function useNextCalendarEvent() {
 export function HomePage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const [chatInput, setChatInput] = useState('')
-  const [chatMessages, setChatMessages] = useState<{ role: 'user' | 'ai'; text: string }[]>([])
-  const [isAsking, setIsAsking] = useState(false)
   const [showImport, setShowImport] = useState(false)
   const { data: nextEvent } = useNextCalendarEvent()
+  const { startRecording } = useRecording()
 
   const today = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })
 
-  async function handleAsk() {
-    if (!chatInput.trim() || isAsking) return
-    const q = chatInput.trim()
-    setChatMessages(prev => [...prev, { role: 'user', text: q }, { role: 'ai', text: '' }])
-    setChatInput('')
-    setIsAsking(true)
-    try {
-      let answer = ''
-      for await (const chunk of streamText('/chat-meeting', { meeting_id: 'cross', question: q })) {
-        answer += chunk
-        setChatMessages(prev => { const u = [...prev]; u[u.length - 1] = { role: 'ai', text: answer }; return u })
-      }
-    } catch {
-      setChatMessages(prev => { const u = [...prev]; u[u.length - 1] = { role: 'ai', text: 'Could not answer. Try again.' }; return u })
-    } finally {
-      setIsAsking(false)
-    }
+  function handleStartMeeting(title?: string) {
+    void startRecording(title)
+    navigate({ to: '/recording' })
   }
 
   return (
@@ -52,13 +37,18 @@ export function HomePage() {
       <div className="flex flex-col items-center gap-3 mb-10">
         <span className="text-[13px] font-medium tracking-wide" style={{ color: 'rgba(255,255,255,0.5)' }}>{today}</span>
         {nextEvent && (
-          <div className="flex items-center gap-2 rounded-full px-[14px] py-[7px] border" style={{ background: 'rgba(255,255,255,0.04)', borderColor: 'rgba(255,255,255,0.05)' }}>
-            <span className="w-[7px] h-[7px] rounded-full flex-none" style={{ background: '#febc2e' }} />
+          <button
+            onClick={() => handleStartMeeting(nextEvent.title)}
+            className="flex items-center gap-2 rounded-full px-[14px] py-[7px] border bg-transparent cursor-pointer transition-all hover:brightness-125"
+            style={{ background: 'rgba(255,255,255,0.04)', borderColor: 'rgba(255,255,255,0.08)' }}
+          >
+            <span className="w-[7px] h-[7px] rounded-full flex-none animate-pulse" style={{ background: '#febc2e' }} />
             <span className="text-[12.5px]" style={{ color: 'rgba(255,255,255,0.6)' }}>
               <span style={{ color: 'rgba(255,255,255,0.42)' }}>Next: </span>
               {nextEvent.title} at {new Date(nextEvent.start_time).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}
             </span>
-          </div>
+            <span className="text-[11px] font-medium ml-1" style={{ color: '#7d6bff' }}>Start →</span>
+          </button>
         )}
       </div>
 
@@ -74,7 +64,7 @@ export function HomePage() {
 
       {/* Start meeting */}
       <button
-        onClick={() => navigate({ to: '/recording' })}
+        onClick={() => handleStartMeeting()}
         className="flex items-center gap-[10px] text-white border-none font-semibold text-[16px] tracking-tight px-[38px] py-[16px] rounded-full cursor-pointer animate-pulse-glow transition-all hover:brightness-110 hover:-translate-y-px"
         style={{ background: 'linear-gradient(145deg,#7d6bff,#5b46e0)' }}
       >
@@ -93,47 +83,6 @@ export function HomePage() {
         <Upload size={14} />
         <span className="text-[13.5px]">Import Recording</span>
       </button>
-
-      {/* Past meetings AI chat */}
-      <div className="absolute bottom-0 left-0 right-0 border-t" style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
-        {chatMessages.length > 0 && (
-          <div className="max-h-[180px] overflow-y-auto px-6 py-4 flex flex-col gap-3">
-            {chatMessages.map((msg, i) => (
-              <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                <div
-                  className="max-w-[70%] text-[13px] leading-relaxed px-[13px] py-[9px]"
-                  style={msg.role === 'user'
-                    ? { background: 'rgba(125,107,255,0.18)', color: '#fff', borderRadius: '14px 14px 4px 14px' }
-                    : { color: 'rgba(255,255,255,0.82)' }
-                  }
-                >
-                  {msg.text || (isAsking && i === chatMessages.length - 1 ? '…' : '')}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-        <div className="flex items-center gap-3 px-6 py-4">
-          <div className="flex items-center gap-2 flex-1 rounded-xl px-[14px] py-[11px]" style={{ background: 'rgba(255,255,255,0.05)' }}>
-            <input
-              value={chatInput}
-              onChange={e => setChatInput(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && handleAsk()}
-              placeholder="Ask about your past meetings…"
-              className="flex-1 bg-transparent border-none outline-none text-[13.5px]"
-              style={{ color: '#fff' }}
-            />
-            <button
-              onClick={handleAsk}
-              disabled={!chatInput.trim() || isAsking}
-              className="flex items-center justify-center rounded-lg flex-none cursor-pointer border-none transition-opacity hover:opacity-80 disabled:opacity-40"
-              style={{ width: 28, height: 28, background: 'linear-gradient(145deg,#7d6bff,#5b46e0)' }}
-            >
-              <Send size={13} color="#fff" />
-            </button>
-          </div>
-        </div>
-      </div>
 
       {/* Import modal */}
       {showImport && (

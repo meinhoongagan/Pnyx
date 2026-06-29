@@ -68,6 +68,13 @@ except (ImportError, ValueError):
 
 logger = logging.getLogger(__name__)
 
+# ── Behavior Preset Feature Flag ──────────────────────────────────────────────
+# Intentionally disabled for the internal rollout. We are validating the default
+# AI experience before introducing role-specific behavior presets.
+# To re-enable: set USE_BEHAVIOR_PRESETS=true in the environment.
+USE_BEHAVIOR_PRESETS: bool = os.getenv("USE_BEHAVIOR_PRESETS", "false").lower() == "true"
+# ─────────────────────────────────────────────────────────────────────────────
+
 SYSTEM_HOST_SKILLS: Dict[str, str] = load_system_skill_templates()
 CORE_EVENT_TYPES = {"decision_candidate", "open_discussion"}
 
@@ -111,18 +118,49 @@ COMMITMENT_LANGUAGE_RE = re.compile(
 )
 
 BEHAVIOR_CATEGORY_ALIASES = {
-    "decision_candidate": {"decision_candidate", "decision", "decisions"},
-    "open_discussion": {
-        "open_discussion",
-        "open_question",
-        "open_questions",
-        "discussion",
-        "discussions",
+    "decision_candidate": {
+        "decision_candidate", "decision", "decisions", "strategic_decision",
+        "commitment", "resolution", "alignment", "agreed", "choice",
+        "engineering_commitment",
     },
-    "follow_up_needed": {"follow_up_needed", "action_item", "action_items"},
-    "ai_recommendation": {"ai_recommendation", "recommendation", "recommendations"},
-    "risk_signal": {"risk_signal", "key_insight", "insight", "insights"},
-    "ai_insight": {"ai_insight", "key_insight", "insight", "insights"},
+    "open_discussion": {
+        "open_discussion", "open_question", "open_questions",
+        "discussion", "discussions", "question", "questions",
+        "unresolved", "debate", "consideration",
+    },
+    "follow_up_needed": {
+        "follow_up_needed", "action_item", "action_items",
+        "follow_up", "follow_ups", "task", "tasks", "todo", "todos",
+        "next_step", "next_steps", "ownership",
+    },
+    "ai_recommendation": {
+        "ai_recommendation", "recommendation", "recommendations",
+        "suggestion", "suggestions", "advice",
+    },
+    "risk_signal": {
+        "risk_signal", "risk", "risks", "key_risk", "blocker", "blockers",
+        "concern", "concerns", "critical_issue", "issue", "pain_point",
+        "pain_points", "friction", "problem",
+    },
+    "ai_insight": {
+        "ai_insight", "key_insight", "insight", "insights",
+        "key_metric", "metric", "metrics", "data_point", "data_points",
+        "observation", "observations", "analysis", "performance",
+        "performance_update", "update", "context", "context_update",
+        "feature_request", "feature_requests",
+    },
+}
+
+# Keyword patterns for fuzzy label matching when no alias matches.
+# Used as a last-resort fallback to avoid silently dropping valid insights
+# when an LLM-compiled behavior spec uses custom category IDs.
+_CATEGORY_LABEL_KEYWORDS: dict[str, set[str]] = {
+    "decision_candidate": {"decision", "commit", "agree", "resolve", "align"},
+    "follow_up_needed": {"action", "follow", "task", "todo", "next", "owner"},
+    "risk_signal": {"risk", "block", "concern", "pain", "friction", "threat", "blocker"},
+    "ai_insight": {"insight", "metric", "data", "perform", "observ", "analys", "feature", "request"},
+    "open_discussion": {"question", "discuss", "open", "unresolved"},
+    "ai_recommendation": {"recommend", "suggest", "advice"},
 }
 DEFAULT_PROVIDER_MODELS = {
     "gemini": os.getenv("GEMINI_DEFAULT_MODEL", "gemini-2.0-flash"),
@@ -1248,6 +1286,15 @@ class AIParticipantEngine:
                     self._temp_suggestions
                 )
 
+            # Quality pipeline: cross-type dedup, structural filter, category fix
+            if self._temp_suggestions:
+                from .insight_pipeline import clean_suggestions
+                self._temp_suggestions = clean_suggestions(
+                    self._temp_suggestions,
+                    self._host_state.suggested_items,
+                    self._host_state.pinned_items,
+                )
+
             if (
                 not self._temp_suggestions
                 and not (self._host_state.meeting_summary or "").strip()
@@ -1264,9 +1311,6 @@ class AIParticipantEngine:
                     continue
 
                 self._host_state.suggested_items.insert(0, suggestion)
-                self._host_state.suggested_items = self._host_state.suggested_items[
-                    : self._host_policy.max_suggestions_buffer
-                ]
                 self._host_state.counters["suggested"] = (
                     int(self._host_state.counters.get("suggested") or 0) + 1
                 )
@@ -1288,6 +1332,13 @@ class AIParticipantEngine:
                     self._host_state.updated_at = datetime.utcnow().isoformat()
                     self._stats["host_interventions_emitted"] += 1
                     payload["interventions"].append(card.model_dump())
+
+            # Re-rank accumulated suggestions and enforce display cap
+            if self._host_state.suggested_items:
+                from .insight_pipeline import rerank_accumulated
+                self._host_state.suggested_items = rerank_accumulated(
+                    self._host_state.suggested_items
+                )
 
             payload["state_delta"] = self.get_host_state_snapshot()
             return payload
@@ -1718,7 +1769,10 @@ TRANSCRIPT
             timestamp=datetime.utcnow().isoformat(),
             source_type=source_type,
             source_excerpt=event.get("source_excerpt"),
-            metadata={"priority": event.get("priority", "medium")},
+            metadata={
+                **(event.get("metadata") or {}),
+                "priority": event.get("priority", "medium"),
+            },
         )
 
     @staticmethod
@@ -2333,6 +2387,9 @@ TRANSCRIPT
         Post-filter: remove suggestions that don't match the behavior spec.
         Applied after the agent produces events.
         """
+        if not USE_BEHAVIOR_PRESETS:
+            return suggestions
+
         spec = self._behavior_spec
         if not spec or not spec.output_categories:
             return suggestions
@@ -2341,17 +2398,33 @@ TRANSCRIPT
         filtered: List[HostSuggestion] = []
 
         for s in suggestions:
-            # 1. Category must exist in the spec
+            # 1. Category must exist in the spec (alias lookup first)
             behavior_ids = BEHAVIOR_CATEGORY_ALIASES.get(s.event_type, {s.event_type})
             matched_category_id = next(
                 (category_id for category_id in behavior_ids if category_id in allowed_ids),
                 None,
             )
+
+            # Fuzzy fallback: LLM-compiled specs use custom IDs; match on label keywords
+            # so that ai_insight / risk_signal aren't silently dropped.
+            if not matched_category_id:
+                keywords = _CATEGORY_LABEL_KEYWORDS.get(s.event_type, set())
+                for cat in spec.output_categories:
+                    cat_text = f"{cat.id} {cat.label} {cat.description}".lower()
+                    if any(kw in cat_text for kw in keywords):
+                        matched_category_id = cat.id
+                        logger.debug(
+                            "[AIParticipant] Fuzzy-matched '%s' (%s) → spec category '%s'",
+                            s.title, s.event_type, cat.id,
+                        )
+                        break
+
             if not matched_category_id:
                 logger.info(
-                    "[AIParticipant] Filter REJECTED '%s': category '%s' not in behavior spec",
+                    "[AIParticipant] Filter REJECTED '%s': category '%s' not in behavior spec (allowed: %s)",
                     s.title,
                     s.event_type,
+                    sorted(allowed_ids),
                 )
                 self._stats["host_suggestions_suppressed"] = (
                     int(self._stats.get("host_suggestions_suppressed") or 0) + 1
@@ -2504,6 +2577,13 @@ Recent transcript window:
         This is the primary entry point for the v2 behavior system.
         Returns the compiled spec, or None if compilation fails.
         """
+        if not USE_BEHAVIOR_PRESETS:
+            logger.info(
+                "[AIParticipant] Behavior presets disabled (USE_BEHAVIOR_PRESETS=false) — "
+                "skipping preset compilation, using default spec for all users."
+            )
+            return self._behavior_spec  # already the default
+
         text = (behavior_markdown or "").strip()
         if not text:
             return None

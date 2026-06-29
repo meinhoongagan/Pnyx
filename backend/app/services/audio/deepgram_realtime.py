@@ -55,6 +55,10 @@ class DeepgramRealtimeSession:
     on_final as Deepgram events arrive — independently of audio sending.
     """
 
+    # Deepgram closes with NET0001 if no audio/text arrives for ~10s.
+    # We send a KeepAlive JSON frame every 8s when audio is not flowing.
+    _KEEPALIVE_INTERVAL = 8.0
+
     def __init__(self, api_key: str):
         self.api_key = api_key
         self._ws = None
@@ -63,6 +67,8 @@ class DeepgramRealtimeSession:
         self._stopped = False
 
         self._receiver_task: Optional[asyncio.Task] = None
+        self._keepalive_task: Optional[asyncio.Task] = None
+        self._last_audio_at: float = 0.0
         self._session_wall_start: Optional[float] = None
 
         # Callbacks — cached from the first process_audio_chunk call
@@ -94,8 +100,34 @@ class DeepgramRealtimeSession:
         )
         self._connected = True
         self._session_wall_start = time.time()
+        self._last_audio_at = time.time()
         self._receiver_task = asyncio.create_task(self._receive_loop())
+        self._keepalive_task = asyncio.create_task(self._keepalive_loop())
         logger.info("[Deepgram] realtime WebSocket connected (nova-3, language=multi)")
+
+    # ── Keepalive loop ────────────────────────────────────────────────────────
+
+    async def _keepalive_loop(self) -> None:
+        """Send KeepAlive every _KEEPALIVE_INTERVAL seconds when audio is not flowing.
+
+        Deepgram closes the connection (NET0001) if it receives neither audio nor
+        a KeepAlive message within ~10 seconds. This prevents that timeout during
+        natural pauses in speech without having to reconnect.
+        """
+        try:
+            while not self._stopped and self._connected:
+                await asyncio.sleep(self._KEEPALIVE_INTERVAL)
+                if self._stopped or not self._connected:
+                    break
+                silent_for = time.time() - self._last_audio_at
+                if silent_for >= self._KEEPALIVE_INTERVAL and self._ws:
+                    try:
+                        await self._ws.send(json.dumps({"type": "KeepAlive"}))
+                        logger.debug("[Deepgram] KeepAlive sent (silent_for=%.1fs)", silent_for)
+                    except Exception as e:
+                        logger.warning("[Deepgram] KeepAlive send failed: %s", e)
+        except asyncio.CancelledError:
+            pass
 
     # ── Receiver loop ─────────────────────────────────────────────────────────
 
@@ -249,6 +281,7 @@ class DeepgramRealtimeSession:
         try:
             await self._ws.send(audio_data)
             self._bytes_sent += len(audio_data)
+            self._last_audio_at = time.time()
         except Exception as e:
             logger.error("[Deepgram] send error: %s", e)
             self._connected = False
@@ -268,6 +301,12 @@ class DeepgramRealtimeSession:
             return
         self._stopped = True
         await self.flush()
+        if self._keepalive_task and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
+            try:
+                await self._keepalive_task
+            except asyncio.CancelledError:
+                pass
         if self._receiver_task and not self._receiver_task.done():
             self._receiver_task.cancel()
             try:

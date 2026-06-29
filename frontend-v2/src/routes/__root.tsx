@@ -6,6 +6,9 @@ import { SettingsProvider, useSettings } from '@/contexts/SettingsContext'
 import { SettingsModal } from '@/components/settings/SettingsModal'
 import { initDesktopBridge, cleanupDesktopBridge, type DetectedMeeting } from '@/lib/desktopBridge'
 import { MeetingDetectedBanner } from '@/components/layout/MeetingDetectedBanner'
+import { RecordingProvider, useRecording } from '@/contexts/RecordingContext'
+import { RecordingBanner } from '@/components/layout/RecordingBanner'
+import { FloatingAskAI } from '@/components/layout/FloatingAskAI'
 
 export const Route = createRootRoute({
   component: AppShell,
@@ -21,7 +24,9 @@ function AppShell() {
 
   return (
     <SettingsProvider>
-      <AppShellInner />
+      <RecordingProvider>
+        <AppShellInner />
+      </RecordingProvider>
     </SettingsProvider>
   )
 }
@@ -31,6 +36,7 @@ function AppShellInner() {
   const navigate = useNavigate()
   const authed = isAuthenticated()
   const [detectedMeeting, setDetectedMeeting] = useState<DetectedMeeting | null>(null)
+  const { startRecording, status } = useRecording()
 
   useEffect(() => {
     if (!authed) {
@@ -41,8 +47,23 @@ function AppShellInner() {
   useEffect(() => {
     if (authed) {
       initDesktopBridge(
-        () => openSettings('Calendar'),
+        // Tray meeting block click → start recording with calendar title
+        (title) => {
+          void startRecording(title || undefined)
+          navigate({ to: '/recording' })
+        },
         (meeting) => setDetectedMeeting(meeting),
+        // Notification "Take Notes" click → start recording with calendar title
+        (title) => {
+          void startRecording(title || undefined)
+          navigate({ to: '/recording' })
+        },
+        // "Open Pnyx" tray item → go home unless actively recording
+        () => {
+          if (status !== 'recording' && status !== 'paused') {
+            navigate({ to: '/' })
+          }
+        },
       )
       return () => {
         cleanupDesktopBridge()
@@ -62,6 +83,7 @@ function AppShellInner() {
           }}
         />
       )}
+      <RecordingBanner />
       <div className="flex flex-1 min-h-0 overflow-hidden">
         <Sidebar />
         <main className="flex-1 min-w-0 overflow-hidden">
@@ -69,6 +91,7 @@ function AppShellInner() {
         </main>
       </div>
       <SettingsModal />
+      <FloatingAskAI />
     </div>
   )
 }

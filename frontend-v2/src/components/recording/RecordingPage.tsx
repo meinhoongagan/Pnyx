@@ -1,55 +1,13 @@
-import { useState, useRef, useEffect, useCallback } from 'react'
+import { useEffect, useReducer, useRef } from 'react'
+import { useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
-import { ChevronDown, ChevronUp, Send, Square, Mic, AlertCircle } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Square, Mic, AlertCircle, Pause, Play } from 'lucide-react'
 import { cn } from '@/lib/cn'
-import { api, streamText, WS_URL } from '@/lib/api'
-import { AudioStreamClient, type StreamingCallbacks } from '@/lib/AudioStreamClient'
-import { setTrayState } from '@/lib/desktopBridge'
-
-interface TranscriptLine {
-  text: string
-  partial: boolean
-  timestamp: number
-  speaker?: string
-  audio_start_time?: number
-  audio_end_time?: number
-  duration?: number
-}
-
-interface InsightCard {
-  id: string
-  kind: 'Decision' | 'Risk' | 'Action Item' | 'Open Question'
-  title: string
-  detail?: string
-  severity?: 'low' | 'medium' | 'high' | 'critical'
-}
+import { useRecording, type InsightCard } from '@/contexts/RecordingContext'
+import { isDesktop } from '@/lib/platform'
 
 const KIND_COLORS: Record<InsightCard['kind'], string> = {
   'Decision': '#7d6bff', 'Risk': '#ff9f0a', 'Action Item': '#3b9eff', 'Open Question': '#8e8e96',
-}
-
-function useTimer() {
-  const [seconds, setSeconds] = useState(0)
-  useEffect(() => {
-    const id = setInterval(() => setSeconds(s => s + 1), 1000)
-    return () => clearInterval(id)
-  }, [])
-  const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60), s = seconds % 60
-  const f = (n: number) => String(n).padStart(2, '0')
-  return h > 0 ? `${f(h)}:${f(m)}:${f(s)}` : `${f(m)}:${f(s)}`
-}
-
-function mapEventType(t: string): InsightCard['kind'] {
-  if (/decision/i.test(t)) return 'Decision'
-  if (/risk|blocker/i.test(t)) return 'Risk'
-  if (/action|task/i.test(t)) return 'Action Item'
-  return 'Open Question'
-}
-
-function mapPriority(p: string): InsightCard['kind'] {
-  if (p === 'high') return 'Risk'
-  if (p === 'medium') return 'Action Item'
-  return 'Open Question'
 }
 
 const SPEAKER_PALETTE = ['#7d6bff', '#3b9eff', '#ff9f0a', '#30d158', '#ff6b6b', '#bf5af2']
@@ -58,190 +16,50 @@ function speakerColor(speaker: string): string {
   return SPEAKER_PALETTE[n % SPEAKER_PALETTE.length]
 }
 
+function formatElapsed(secs: number): string {
+  const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60), s = secs % 60
+  const f = (n: number) => String(n).padStart(2, '0')
+  return h > 0 ? `${f(h)}:${f(m)}:${f(s)}` : `${f(m)}:${f(s)}`
+}
+
 export function RecordingPage() {
   const navigate = useNavigate()
-  const timer = useTimer()
+  const { status, meetingTitle, startedAt, transcript, insights, error, startRecording, stopRecording, pauseRecording, resumeRecording, clearError } = useRecording()
 
-  // The meeting ID is set by the WebSocket server on connect — we don't need to pre-create it
-  const [meetingId, setMeetingId] = useState<string | null>(null)
-  const [transcript, setTranscript] = useState<TranscriptLine[]>([])
-  const [insights, setInsights] = useState<InsightCard[]>([])
-  const [transcriptCollapsed, setTranscriptCollapsed] = useState(false)
+  // Local UI state
+  const [transcriptCollapsed, setTranscriptCollapsed] = useState(true)
+  const [insightsCollapsed, setInsightsCollapsed] = useState(true)
   const [scratchpad, setScratchpad] = useState('')
-  const [askInput, setAskInput] = useState('')
-  const [askMessages, setAskMessages] = useState<{ role: 'user' | 'ai'; text: string }[]>([])
-  const [isAsking, setIsAsking] = useState(false)
-  const [status, setStatus] = useState<'connecting' | 'recording' | 'error'>('connecting')
-  const [error, setError] = useState<string | null>(null)
   const transcriptEndRef = useRef<HTMLDivElement>(null)
-  const clientRef = useRef<AudioStreamClient | null>(null)
-  const meetingIdRef = useRef<string | null>(null)
 
-  const buildCallbacks = useCallback((): StreamingCallbacks => ({
-    onConnected: (sid) => {
-      console.log('[RecordingPage] Connected, session:', sid)
-      // The server uses session_id as meeting_id when no meeting_id is provided
-      if (!meetingIdRef.current) {
-        meetingIdRef.current = sid
-        setMeetingId(sid)
-      }
-      setStatus('recording')
-      setTrayState('recording')
-    },
-    onPartial: (text) => {
-      setTranscript(prev => {
-        const withoutPartial = prev.filter(l => !l.partial)
-        return [...withoutPartial, { text, partial: true, timestamp: Date.now() }]
-      })
-    },
-    onFinal: (text, _confidence, _reason, timing, metadata) => {
-      setTranscript(prev => {
-        const withoutPartial = prev.filter(l => !l.partial)
-        return [...withoutPartial, {
-          text,
-          partial: false,
-          timestamp: Date.now(),
-          speaker: metadata?.speaker,
-          audio_start_time: timing?.start,
-          audio_end_time: timing?.end,
-          duration: timing?.duration,
-        }]
-      })
-    },
-    onHostSuggestion: (s) => {
-      setInsights(prev => {
-        if (prev.find(c => c.id === s.id)) return prev
-        return [...prev, { id: s.id, kind: mapEventType(s.event_type), title: s.title, detail: s.content }]
-      })
-    },
-    onHostIntervention: (iv) => {
-      setInsights(prev => {
-        if (prev.find(c => c.id === iv.id)) return prev
-        return [...prev, { id: iv.id, kind: mapPriority(iv.priority), title: iv.headline, detail: iv.body }]
-      })
-    },
-    onError: (err, code) => {
-      console.error('[RecordingPage] Audio stream error:', err, code)
-      setStatus('error')
-      setError(err.message)
-      setTrayState('idle')
-    },
-    onDisconnected: () => {
-      console.log('[RecordingPage] Disconnected')
-    },
-  }), [])
-
-  // Start recording on mount — NO pre-create call needed.
-  // The WebSocket backend auto-creates the meeting when it receives a new connection.
-  // The session_id returned in the "connected" message is the meeting_id.
+  // Timer: re-render every second, compute from startedAt so it survives navigation
+  const [, tick] = useReducer(x => x + 1, 0)
   useEffect(() => {
-    let destroyed = false
+    if (!startedAt) return
+    const id = setInterval(tick, 1000)
+    return () => clearInterval(id)
+  }, [startedAt])
+  const elapsed = startedAt ? Math.floor((Date.now() - startedAt) / 1000) : 0
 
-    async function start() {
-      try {
-        const token = localStorage.getItem("google_id_token") ?? undefined
-        if (!token) {
-          setError('Not authenticated. Please sign in again.')
-          setStatus('error')
-          return
-        }
-
-        const client = new AudioStreamClient(WS_URL)
-        clientRef.current = client
-
-        // No meetingId pre-created — backend will assign one on connect
-        await client.start(buildCallbacks(), undefined, undefined, token)
-
-        if (!destroyed) {
-          setStatus('recording')
-        }
-      } catch (e: unknown) {
-        if (!destroyed) {
-          const msg = e instanceof Error ? e.message : String(e)
-          setError('Failed to start recording: ' + msg)
-          setStatus('error')
-        }
-      }
+  // Start recording on mount if not already active
+  useEffect(() => {
+    if (status === 'idle') {
+      void startRecording()
     }
+    // No cleanup here — recording persists when navigating away
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
-    start()
-    return () => {
-      destroyed = true
-      clientRef.current?.stop()
-      clientRef.current = null
-      setTrayState('idle')
-    }
-  }, [buildCallbacks])
-
+  // Auto-scroll transcript
   useEffect(() => {
     if (!transcriptCollapsed) transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [transcript, transcriptCollapsed])
 
   async function handleStop() {
-    setTrayState('processing')
-    await clientRef.current?.stop()
-    clientRef.current = null
-    const mid = meetingIdRef.current
-    const finalTranscript = transcript.filter(l => !l.partial && l.text.trim())
-    if (mid && finalTranscript.length > 0) {
-      try {
-        await api.post('/save-transcript', {
-          meeting_id: mid,
-          session_id: mid,
-          meeting_title: 'Live Meeting',
-          transcripts: finalTranscript.map((line, index) => ({
-            id: `${mid}-${index}-${line.timestamp}`,
-            text: line.text,
-            timestamp: new Date(line.timestamp).toISOString(),
-            audio_start_time: line.audio_start_time,
-            audio_end_time: line.audio_end_time,
-            duration: line.duration,
-          })),
-        })
-      } catch (saveError) {
-        console.warn('[RecordingPage] Failed to save transcript before navigation:', saveError)
-      }
-    }
-    setTrayState('idle')
+    const mid = await stopRecording()
     if (mid) {
       navigate({ to: '/meeting/$meetingId', params: { meetingId: mid } })
     } else {
       navigate({ to: '/' })
-    }
-  }
-
-  async function handleAsk() {
-    const mid = meetingIdRef.current
-    if (!askInput.trim() || isAsking || !mid) return
-    const q = askInput.trim()
-    setAskMessages(prev => [...prev, { role: 'user', text: q }])
-    setAskInput('')
-    setIsAsking(true)
-
-    try {
-      let answer = ''
-      setAskMessages(prev => [...prev, { role: 'ai', text: '' }])
-      const context = transcript.filter(l => !l.partial).map(l => l.text).join('\n')
-      for await (const chunk of streamText('/chat-meeting', {
-        meeting_id: mid,
-        question: q,
-        context_text: context,
-      })) {
-        answer += chunk
-        setAskMessages(prev => {
-          const updated = [...prev]
-          updated[updated.length - 1] = { role: 'ai', text: answer }
-          return updated
-        })
-      }
-    } catch {
-      setAskMessages(prev => {
-        const u = [...prev]
-        u[u.length - 1] = { role: 'ai', text: 'Could not answer. Try again.' }
-        return u
-      })
-    } finally {
-      setIsAsking(false)
     }
   }
 
@@ -263,25 +81,75 @@ export function RecordingPage() {
                 <span className="w-[9px] h-[9px] rounded-full animate-rec-pulse" style={{ background: '#ff453a' }} />
               )}
               <span className="text-[14px] font-medium">
-                {status === 'connecting' ? 'Connecting…' : status === 'error' ? 'Error' : 'Live'}
+                {status === 'connecting' ? 'Connecting…' : status === 'error' ? 'Error' : meetingTitle}
               </span>
             </div>
-            <span className="text-[12px] font-mono" style={{ color: 'rgba(255,255,255,0.35)' }}>{timer}</span>
+            <span className="text-[12px] font-mono" style={{ color: 'rgba(255,255,255,0.35)' }}>{formatElapsed(elapsed)}</span>
           </div>
-          <button
-            onClick={handleStop}
-            className="flex items-center gap-[7px] text-white border-none text-[13px] font-medium px-4 py-2 rounded-lg cursor-pointer transition-all hover:brightness-110"
-            style={{ background: 'rgba(255,69,58,0.18)', color: '#ff453a' }}
-          >
-            <Square size={13} fill="#ff453a" />
-            Stop Recording
-          </button>
+          <div className="flex items-center gap-2">
+            {status === 'paused' ? (
+              <button
+                onClick={() => void resumeRecording()}
+                className="flex items-center gap-[7px] border-none text-[13px] font-medium px-4 py-2 rounded-lg cursor-pointer transition-all hover:brightness-110"
+                style={{ background: 'rgba(48,209,88,0.14)', color: '#30d158' }}
+              >
+                <Play size={13} />
+                Resume
+              </button>
+            ) : (
+              <button
+                onClick={() => void pauseRecording()}
+                className="flex items-center gap-[7px] border-none text-[13px] font-medium px-4 py-2 rounded-lg cursor-pointer transition-all hover:brightness-110"
+                style={{ background: 'rgba(255,255,255,0.07)', color: 'rgba(255,255,255,0.65)' }}
+              >
+                <Pause size={13} />
+                Pause
+              </button>
+            )}
+            <button
+              onClick={handleStop}
+              className="flex items-center gap-[7px] text-white border-none text-[13px] font-medium px-4 py-2 rounded-lg cursor-pointer transition-all hover:brightness-110"
+              style={{ background: 'rgba(255,69,58,0.18)', color: '#ff453a' }}
+            >
+              <Square size={13} fill="#ff453a" />
+              Stop
+            </button>
+          </div>
         </div>
 
         {/* Error banner */}
         {error && (
-          <div className="mx-6 mt-4 px-4 py-3 rounded-xl text-[13px]" style={{ background: 'rgba(255,69,58,0.12)', color: '#ff8a7a', border: '1px solid rgba(255,69,58,0.2)' }}>
-            {error}
+          <div
+            className="mx-6 mt-4 px-4 py-3 rounded-xl text-[13px]"
+            style={{ background: 'rgba(255,69,58,0.12)', color: '#ff8a7a', border: '1px solid rgba(255,69,58,0.2)' }}
+          >
+            {error === 'mic_denied' ? (
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex flex-col gap-[6px]">
+                  <span>Microphone access denied. Allow Pnyx in System Settings → Privacy & Security → Microphone.</span>
+                  {isDesktop() && (
+                    <button
+                      onClick={async () => {
+                        try {
+                          const { open } = await import('@tauri-apps/plugin-shell')
+                          await open('x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone')
+                        } catch { /* ignore */ }
+                      }}
+                      className="text-[12px] underline cursor-pointer bg-transparent border-none p-0 self-start"
+                      style={{ color: '#ff8a7a' }}
+                    >
+                      Open System Settings →
+                    </button>
+                  )}
+                </div>
+                <button onClick={clearError} className="opacity-60 hover:opacity-100 bg-transparent border-none cursor-pointer text-inherit text-[12px] flex-shrink-0">✕</button>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between">
+                <span>{error}</span>
+                <button onClick={clearError} className="ml-3 opacity-60 hover:opacity-100 bg-transparent border-none cursor-pointer text-inherit text-[12px]">✕</button>
+              </div>
+            )}
           </div>
         )}
 
@@ -293,7 +161,7 @@ export function RecordingPage() {
             style={{ borderColor: 'rgba(255,255,255,0.05)' }}
           >
             <span className="text-[12px] font-medium tracking-widest uppercase" style={{ color: 'rgba(255,255,255,0.35)' }}>Live Transcript</span>
-            {transcriptCollapsed ? <ChevronDown size={14} style={{ color: 'rgba(255,255,255,0.4)' }} /> : <ChevronUp size={14} style={{ color: 'rgba(255,255,255,0.4)' }} />}
+            {transcriptCollapsed ? <ChevronRight size={14} style={{ color: 'rgba(255,255,255,0.4)' }} /> : <ChevronLeft size={14} style={{ color: 'rgba(255,255,255,0.4)' }} />}
           </button>
 
           {!transcriptCollapsed && (
@@ -335,73 +203,85 @@ export function RecordingPage() {
         </div>
       </div>
 
-      {/* RIGHT — insights + ask AI */}
-      <div className="flex flex-col w-[320px] flex-none border-l" style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
-
-        {/* AI Insights */}
-        <div className="flex-1 overflow-y-auto">
-          <div className="px-5 py-4 border-b" style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
-            <span className="text-[11px] font-medium tracking-widest uppercase" style={{ color: 'rgba(255,255,255,0.35)' }}>AI Insights</span>
-          </div>
-          <div className="flex flex-col gap-3 px-4 py-4">
-            {insights.length === 0 ? (
-              <p className="text-[13px] text-center py-8" style={{ color: 'rgba(255,255,255,0.2)' }}>
-                Insights will appear as you speak
-              </p>
-            ) : (
-              insights.map(card => (
-                <div key={card.id} className="rounded-xl p-3" style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.06)' }}>
-                  <div className="flex items-center gap-2 mb-1">
-                    <span className="text-[11px] font-semibold" style={{ color: KIND_COLORS[card.kind] }}>{card.kind}</span>
-                  </div>
-                  <p className="text-[13px] font-medium leading-snug">{card.title}</p>
-                  {card.detail && <p className="text-[12px] mt-1 leading-relaxed" style={{ color: 'rgba(255,255,255,0.45)' }}>{card.detail}</p>}
-                </div>
-              ))
+      {/* RIGHT — collapsible AI Insights sidebar */}
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          flexShrink: 0,
+          borderLeft: '1px solid rgba(255,255,255,0.05)',
+          width: insightsCollapsed ? 40 : 300,
+          transition: 'width 0.2s ease',
+          overflow: 'hidden',
+          background: '#0f0f0f',
+        }}
+      >
+        {insightsCollapsed ? (
+          /* Collapsed strip — click to open */
+          <div
+            onClick={() => setInsightsCollapsed(false)}
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              paddingTop: 16,
+              gap: 10,
+              cursor: 'pointer',
+              height: '100%',
+            }}
+          >
+            <ChevronLeft size={14} color="rgba(255,255,255,0.35)" />
+            {insights.length > 0 && (
+              <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 5px', borderRadius: 99, background: 'rgba(125,107,255,0.25)', color: '#9d8eff' }}>
+                {insights.length}
+              </span>
             )}
+            <span style={{
+              fontSize: 10, fontWeight: 500, letterSpacing: '0.12em', textTransform: 'uppercase',
+              color: 'rgba(255,255,255,0.3)', writingMode: 'vertical-rl', transform: 'rotate(180deg)',
+            }}>
+              AI Insights
+            </span>
           </div>
-        </div>
-
-        {/* Ask AI */}
-        <div className="border-t flex flex-col" style={{ borderColor: 'rgba(255,255,255,0.05)', maxHeight: 320 }}>
-          <div className="px-5 py-3 border-b flex-none" style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
-            <span className="text-[11px] font-medium tracking-widest uppercase" style={{ color: 'rgba(255,255,255,0.35)' }}>Ask AI</span>
-          </div>
-          <div className="overflow-y-auto flex-1 px-4 py-3 flex flex-col gap-2">
-            {askMessages.map((msg, i) => (
-              <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                <div
-                  className="max-w-[90%] text-[12.5px] leading-relaxed px-3 py-2 rounded-xl"
-                  style={msg.role === 'user'
-                    ? { background: 'rgba(125,107,255,0.2)', color: '#fff' }
-                    : { color: 'rgba(255,255,255,0.75)' }
-                  }
-                >
-                  {msg.text || (isAsking && i === askMessages.length - 1 ? '…' : '')}
-                </div>
+        ) : (
+          /* Expanded panel */
+          <>
+            {/* Header */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 16px', borderBottom: '1px solid rgba(255,255,255,0.05)', flexShrink: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontSize: 11, fontWeight: 500, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'rgba(255,255,255,0.4)' }}>AI Insights</span>
+                {insights.length > 0 && (
+                  <span style={{ fontSize: 10, fontWeight: 600, padding: '2px 6px', borderRadius: 99, background: 'rgba(125,107,255,0.22)', color: '#9d8eff' }}>
+                    {insights.length}
+                  </span>
+                )}
               </div>
-            ))}
-          </div>
-          <div className="flex items-center gap-2 px-4 py-3 border-t flex-none" style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
-            <input
-              value={askInput}
-              onChange={e => setAskInput(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && !e.shiftKey && handleAsk()}
-              placeholder={meetingId ? 'Ask about this meeting…' : 'Connecting…'}
-              disabled={!meetingId}
-              className="flex-1 bg-transparent border-none outline-none text-[12.5px]"
-              style={{ color: '#fff' }}
-            />
-            <button
-              onClick={handleAsk}
-              disabled={!askInput.trim() || isAsking || !meetingId}
-              className="flex items-center justify-center rounded-lg flex-none cursor-pointer border-none disabled:opacity-30"
-              style={{ width: 26, height: 26, background: 'linear-gradient(145deg,#7d6bff,#5b46e0)' }}
-            >
-              <Send size={12} color="#fff" />
-            </button>
-          </div>
-        </div>
+              <div
+                onClick={() => setInsightsCollapsed(true)}
+                style={{ cursor: 'pointer', padding: 4, borderRadius: 6, display: 'flex', alignItems: 'center' }}
+              >
+                <ChevronRight size={14} color="rgba(255,255,255,0.4)" />
+              </div>
+            </div>
+
+            {/* Cards */}
+            <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10, padding: 14 }}>
+              {insights.length === 0 ? (
+                <p style={{ fontSize: 13, textAlign: 'center', padding: '40px 0', color: 'rgba(255,255,255,0.2)', margin: 0 }}>
+                  Insights will appear as you speak
+                </p>
+              ) : (
+                insights.map(card => (
+                  <div key={card.id} style={{ borderRadius: 12, padding: 12, background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.06)' }}>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: KIND_COLORS[card.kind] }}>{card.kind}</span>
+                    <p style={{ fontSize: 13, fontWeight: 500, lineHeight: 1.45, margin: '4px 0 0' }}>{card.title}</p>
+                    {card.detail && <p style={{ fontSize: 12, lineHeight: 1.5, color: 'rgba(255,255,255,0.45)', margin: '4px 0 0' }}>{card.detail}</p>}
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
       </div>
     </div>
   )

@@ -52,6 +52,7 @@ class ClassificationResult:
     subtype: MeetingSubtype = MeetingSubtype.NONE
     secondary_types: List["MeetingType"] = field(default_factory=list)
     confidence: float = 0.0
+    confidence_secondary: float = 0.0
 
     @property
     def type_key(self) -> str:
@@ -67,6 +68,7 @@ class ClassificationResult:
             "subtype": self.subtype_key,
             "secondary_types": [t.value for t in self.secondary_types],
             "confidence": round(self.confidence, 3),
+            "confidence_secondary": round(self.confidence_secondary, 3),
         }
 
     @staticmethod

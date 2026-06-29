@@ -682,6 +682,41 @@ def _build_synthesis_prompt(
                 "business impact statements, and solution recommendations are hallucinations in this "
                 "context unless explicitly stated by a participant."
             )
+        elif (
+            classification.meeting_type == MeetingType.CUSTOMER
+            and classification.subtype == MeetingSubtype.DISCOVERY
+        ):
+            parts.append(
+                "=== MEETING TYPE: CUSTOMER DISCOVERY (evidence-first, conditional sections) ===\n"
+                "This is a **customer discovery / user interview**. Apply these rules strictly:\n\n"
+                "CONDITIONAL SECTIONS — omit entirely unless the transcript contains explicit evidence:\n"
+                "  • Current Workflow: only if the customer described existing tools, process, or workarounds\n"
+                "  • Desired Outcomes: only if the customer explicitly stated what outcome they want\n"
+                "  • Trust Concerns: only if trust, reliability, hallucinations, accuracy, auditability, "
+                "citations, verification, or correctness was discussed\n"
+                "  • Product Signals: only if there is an explicit feature request, strong workflow request, "
+                "repeated pain tied to a specific solution, or a clear desired outcome tied to the product. "
+                "Generic complaints do NOT qualify.\n"
+                "  • Buying Signals: only if there is explicit willingness to pay, a budget or pricing "
+                "discussion, procurement or vendor evaluation, stated evaluation criteria, urgency to adopt, "
+                "or a comparison with current tools as part of a purchase decision. "
+                "If absent, omit the section completely — do not write an empty or placeholder entry.\n"
+                "  • Competitive Signals: only if a specific competitor was named or clearly described.\n\n"
+                "PAIN POINTS FORMAT — prefer frequency and impact over severity:\n"
+                "  Frequency: [how often — e.g. '2-3x per week', 'every release cycle']\n"
+                "  Impact: [cost in time, rework, trust, revenue, or repeated decisions]\n"
+                "  Use Severity: [High/Med/Low] only when frequency and impact cannot be inferred.\n\n"
+                "PRIORITY ORDER when ordering sections and deciding what to highlight:\n"
+                "  1. Core problem  2. Current workflow  3. Frequency of pain  4. Business impact\n"
+                "  5. Trust concerns  6. Desired outcomes  7. Feature requests  8. Buying signals  9. Competitor comparisons\n\n"
+                "SUCCESS CHECK before finishing — a reader must be able to answer:\n"
+                "  1. What is the customer's actual problem?\n"
+                "  2. How often does it happen?\n"
+                "  3. What does it cost them?\n"
+                "  4. How do they solve it today?\n"
+                "  5. What outcome do they want?\n"
+                "  6. Would they pay for a solution, and why or why not?"
+            )
         else:
             secondary_hint = ""
             if classification.secondary_types:
@@ -1018,22 +1053,43 @@ DETERMINE the customer meeting sub-type, then use the matching structure:
 
 ━━━ IF CUSTOMER DISCOVERY / USER INTERVIEW ━━━
 
+Sections are CONDITIONAL — include a section ONLY when the transcript contains
+supporting evidence for that signal type. Omit sections with no evidence entirely.
+
 ### Customer Profile
 [Who was interviewed — company, role, context. One or two sentences.]
 
-### Key Pain Points
-- [Pain point] — Severity: [High / Med / Low]
+### Core Problem
+[The customer's primary problem — their words, not your interpretation. 1-2 sentences.]
 
-### Current Workflow
-[How they solve this today — tools, steps, workarounds]
+### Pain Points
+- [Pain point]
+  Frequency: [how often — e.g. '2-3x per week', 'every release cycle']
+  Impact: [cost in time, rework, trust, revenue, or repeated decisions]
+  (Use Severity: High/Med/Low only when frequency and impact cannot be inferred.)
 
-### Insights
-- [Non-obvious finding from the conversation]
+### Current Workflow  *(omit if customer did not describe existing tools or process)*
+- Existing tools: [list]
+- Current process: [how they work today]
+- Manual workarounds: [what they do by hand]
+- Source of truth: [where information lives today]
 
-### Product Signals
-- [Feature gap or specific request] — [how often this came up]
+### Desired Outcomes  *(omit if no desired outcome was explicitly stated)*
+- [Outcome — their words where possible]
 
-### Follow-ups
+### Trust Concerns  *(omit if trust, accuracy, hallucinations, or auditability were NOT discussed)*
+- [Concern] — [quote or close paraphrase]
+
+### Product Signals  *(omit if NO explicit feature request, strong workflow request, repeated pain tied to a solution, or clear desired outcome)*
+- [Feature or workflow request] — [evidence: quote or paraphrase]
+
+### Buying Signals  *(omit if NO willingness to pay, budget, procurement, evaluation criteria, urgency, or purchase-comparison appeared)*
+- [Signal] — [evidence: quote or paraphrase]
+
+### Competitive Signals  *(omit if no specific competitor was named)*
+- **[Competitor]**: does well — [what] | does poorly — [what]
+
+### Follow-ups  *(omit if no concrete follow-up was stated)*
 - **[Owner]** — [task] (add `— by <date>` only if explicitly stated)
 
 ━━━ IF SALES DEMO / CLIENT CALL ━━━

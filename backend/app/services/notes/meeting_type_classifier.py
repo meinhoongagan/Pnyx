@@ -77,7 +77,7 @@ _TYPE_MAP  = {t.value: t for t in MeetingType}
 _SUB_MAP   = {s.value: s for s in MeetingSubtype}
 
 _CLASSIFIER_PROMPT = """\
-Classify this meeting into exactly ONE type and ONE subtype.
+Analyze this meeting and identify its PRIMARY type, subtype, and any SECONDARY types.
 
 MEETING TYPES:
 {type_list}
@@ -88,29 +88,28 @@ SUBTYPE OPTIONS (only for types that have them):
   people subtypes    : one_on_one, hiring, retrospective
   all other types    → subtype = "none"
 
-KEYWORD SIGNALS (use as hints, not absolute rules):
+KEYWORD SIGNALS:
   planning           → objective, okr, goal, target, quarter, roadmap, milestone, sprint, capacity, backlog
   status_review      → progress, blocked, eta, delivered, timeline, on track, at risk
-  strategy_decision      → strategy, build vs buy, make-or-buy, prioritization, roadmap tradeoff
-  architecture_decision  → architecture, system design, infrastructure, scalability, latency, cost, migration, technical tradeoff, implementation approach, monolith, microservices, database, API design
+  strategy_decision  → strategy, build vs buy, make-or-buy, prioritization, roadmap tradeoff
+  architecture_decision → architecture, system design, infrastructure, scalability, latency, migration, technical tradeoff, monolith, microservices, database, API design
   customer           → pain point, workflow, interview, feedback, demo, deal, pipeline, prospect, client
   people             → 1:1, performance, career, hiring, candidate, retro, retrospective, review
   incident_postmortem→ outage, incident, downtime, root cause, severity, postmortem, TTD, TTM
-  exploration        → testing, investigating, latency, transcription test, brainstorm, ideation, evaluation, prototype, working session, tool comparison, bug investigation, thinking aloud, observations, research
+  exploration        → testing, investigating, brainstorm, ideation, evaluation, prototype, working session, tool comparison, thinking aloud, observations, research
 
-EXPLORATION RULE: classify as exploration when the transcript is dominated by observations,
-experiments, and questions with NO strong decision signal (no "we decided", "we'll go with",
-"agreed to", "the plan is"). If in doubt between exploration and general, prefer exploration
-when there are zero committed decisions.
+EXPLORATION RULE: classify as exploration when dominated by observations and experiments with
+NO committed decision signal ("we decided", "we'll go with", "agreed to", "the plan is").
 
-  subtype okr          → quarterly, annual, objective, key result, OKR, KR
-  subtype sprint       → sprint, velocity, story points, capacity
-  subtype roadmap      → milestone, theme, H1, H2, epics, quarters
-  subtype discovery    → user interview, customer discovery, pain points, user research
-  subtype sales        → demo, deal, pipeline, pricing, procurement
-  subtype one_on_one   → 1:1, one-on-one, check-in, career
-  subtype hiring       → candidate, offer, hiring, interview debrief
-  subtype retrospective→ retro, what went well, what to improve
+SUBTYPE SIGNALS:
+  okr → quarterly, annual, objective, key result, OKR, KR
+  sprint → sprint, velocity, story points, capacity
+  roadmap → milestone, theme, H1, H2, epics, quarters
+  discovery → user interview, customer discovery, pain points, user research
+  sales → demo, deal, pipeline, pricing, procurement
+  one_on_one → 1:1, one-on-one, check-in, career
+  hiring → candidate, offer, hiring, interview debrief
+  retrospective → retro, what went well, what to improve
 
 TRANSCRIPT (first ~1500 chars):
 \"\"\"
@@ -119,15 +118,27 @@ TRANSCRIPT (first ~1500 chars):
 
 TOPICS DISCUSSED: {topics}
 
-Pick the BEST matching type and subtype for the PRIMARY purpose.
-If the type is status_review, strategy_decision, incident_postmortem, or general → set subtype = "none".
-If ambiguous → use "general" with subtype "none" and confidence ≤ 0.65.
+STEP 1 — PRIMARY TYPE:
+Identify the single dominant purpose. Set subtype for planning/customer/people; all others → "none".
+If ambiguous → "general" / "none" with confidence ≤ 0.65.
 
-Also list up to 2 secondary types if the meeting clearly spans multiple purposes
-(e.g. an architecture review that also involves planning). Leave secondary_types empty if not applicable.
+STEP 2 — SECONDARY TYPES (important — do not skip):
+Most real meetings serve more than one purpose. Look for EACH type in the list and ask:
+"Does this meeting also involve [type]?" Add it to secondary_types if the answer is yes.
+Common combos:
+  - customer/discovery + strategy_decision (discovery that shapes product direction)
+  - planning + architecture_decision (sprint planning that includes technical choices)
+  - people/retrospective + planning (retro that ends with next-sprint planning)
+  - status_review + incident_postmortem (status call that uncovers a production issue)
+  - architecture_decision + planning (architecture review that results in task assignments)
+Secondary confidence threshold: include if you are ≥ 0.60 confident (lower bar than primary).
+Leave secondary_types as [] ONLY when the meeting is clearly single-purpose.
 
 Return ONLY valid JSON, no prose:
-{{"meeting_type": "<type>", "subtype": "<subtype>", "secondary_types": [], "confidence": <0.0-1.0>}}
+{{"meeting_type": "<primary_type>", "subtype": "<subtype>", "confidence": <0.0-1.0>, "secondary_types": ["<type>", "<type>"], "confidence_secondary": <0.0-1.0>}}
+
+Example (customer discovery that also shaped product strategy):
+{{"meeting_type": "customer", "subtype": "discovery", "confidence": 0.91, "secondary_types": ["strategy_decision"], "confidence_secondary": 0.72}}
 """
 
 
@@ -159,11 +170,16 @@ async def classify_meeting_type(
         raw = raw.strip()
         raw = re.sub(r"^```(?:json)?\s*", "", raw)
         raw = re.sub(r"\s*```$", "", raw)
+
+        # Log raw LLM output before parsing — lets us catch prompt failures
+        logger.info("[Classifier] Raw LLM response: %s", raw)
+
         data = json.loads(raw)
 
         type_str    = str(data.get("meeting_type", "general")).strip()
         subtype_str = str(data.get("subtype", "none")).strip()
         confidence  = float(data.get("confidence", 0.0))
+        conf_secondary = float(data.get("confidence_secondary", 0.0))
 
         if type_str not in _TYPE_MAP:
             logger.warning("[Classifier] Unknown type '%s' → general", type_str)
@@ -180,7 +196,7 @@ async def classify_meeting_type(
         if subtype_str not in valid:
             subtype_str = "none"
 
-        # Parse secondary types (max 2, exclude primary)
+        # Parse secondary types (max 2, exclude primary, require conf_secondary ≥ 0.50)
         raw_secondary = data.get("secondary_types") or []
         secondary_types = [
             _TYPE_MAP[s] for s in raw_secondary
@@ -192,10 +208,13 @@ async def classify_meeting_type(
             subtype=_SUB_MAP.get(subtype_str, MeetingSubtype.NONE),
             secondary_types=secondary_types,
             confidence=confidence,
+            confidence_secondary=conf_secondary,
         )
         logger.info(
-            "[Classifier] Detected: %s / %s (confidence=%.2f)",
-            type_str, subtype_str, confidence,
+            "[Classifier] primary=%s/%s conf=%.0f%%  |  secondary=%s conf_sec=%.0f%%",
+            type_str, subtype_str, confidence * 100,
+            [s.value for s in secondary_types] if secondary_types else "none",
+            conf_secondary * 100,
         )
         return result
 

@@ -1,5 +1,6 @@
 import { isDesktop } from './platform'
 import { api } from './api'
+import { registerActionTypes, onAction } from '@tauri-apps/plugin-notification'
 
 export interface CalendarEvent {
   event_id: string
@@ -22,13 +23,31 @@ let _bridgeInitialized = false
 let _cachedEvents: CalendarEvent[] = []
 let _fastTimerId: any = null
 let _slowTimerId: any = null
-// Separate sets for 5-min and 1-min notifications so both can fire for each event.
-const _notifiedAt5min = new Set<string>()
-const _notifiedAt1min = new Set<string>()
+// Fire once at exact meeting start time
+const _notifiedAtStart = new Set<string>()
+// Title + timestamp of the most-recently notified calendar meeting
+// Title of the most-recently notified calendar meeting (for "Take Notes" action)
+let _lastNotifiedTitle = ''
 
 function truncate(str: string, maxLen = 15): string {
   if (str.length <= maxLen) return str
   return str.slice(0, maxLen - 3) + '...'
+}
+
+/** Format a minute count as "48min", "1hr 7min", "2hr", etc. */
+function fmtMin(min: number): string {
+  if (min <= 0) return '0min'
+  const h = Math.floor(min / 60)
+  const m = min % 60
+  if (h === 0) return `${m}min`
+  if (m === 0) return `${h}hr`
+  return `${h}hr ${m}min`
+}
+
+/** Returns true if this event has more than one participant (group meeting). */
+function isGroupMeeting(event: CalendarEvent): boolean {
+  if (!event.attendee_emails) return true // native-only event — assume group
+  return event.attendee_emails.length >= 2
 }
 
 /** Helper to format time_label for the tray menu */
@@ -43,13 +62,7 @@ function formatTrayTime(startTime: string, endTime?: string): string {
     return 'Now'
   }
 
-  if (diffMin < 60) return `in ${diffMin} min`
-
-  if (diffMin < 480) {
-    const h = Math.floor(diffMin / 60)
-    const m = diffMin % 60
-    return m === 0 ? `in ${h}h` : `in ${h}h ${m}min`
-  }
+  if (diffMin < 480) return `in ${fmtMin(diffMin)}`
 
   const timePart = start.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
   return timePart
@@ -65,21 +78,16 @@ function formatMenuBarCountdown(event: CalendarEvent): string {
   const truncatedTitle = truncate(event.meeting_title || 'Meeting', 15)
 
   if (diffMin <= 0) {
-    if (event.end_time && now > new Date(event.end_time)) {
-      return ''
+    if (event.end_time && now > new Date(event.end_time)) return '' // ended
+    if (event.end_time) {
+      const minsLeft = Math.ceil((new Date(event.end_time).getTime() - now.getTime()) / 60_000)
+      if (minsLeft > 0) return `${fmtMin(minsLeft)} left: ${truncatedTitle}`
     }
     return `Now: ${truncatedTitle}`
   }
 
-  // Show countdown for any meeting starting within the next 24 hours (1440 minutes)
-  if (diffMin < 1440) {
-    const h = Math.floor(diffMin / 60)
-    const m = diffMin % 60
-    if (h === 0) {
-      return `in ${m}m: ${truncatedTitle}`
-    }
-    return m === 0 ? `in ${h}h: ${truncatedTitle}` : `in ${h}h ${m}m: ${truncatedTitle}`
-  }
+  // Show countdown for meetings starting within the next 24 hours
+  if (diffMin < 1440) return `in ${fmtMin(diffMin)}: ${truncatedTitle}`
 
   return ''
 }
@@ -126,11 +134,18 @@ async function refreshTrayDisplay() {
     console.warn('[desktopBridge] update_tray_meetings failed:', err)
   }
 
-  // 2. Determine upcoming event for menu bar countdown
-  const upcomingEvent = activeMeetings.find(e => new Date(e.start_time) > now)
+  // 2. Determine event for menu bar countdown.
+  // Only show a running meeting's time-left if it has >1 participant (group meeting).
+  // Solo blocks (1 attendee) are skipped — fall through to next upcoming instead.
+  const activeMeeting = activeMeetings.find(e =>
+    new Date(e.start_time) <= now &&
+    (!e.end_time || new Date(e.end_time) > now) &&
+    isGroupMeeting(e)
+  )
+  const eventForCountdown = activeMeeting ?? activeMeetings.find(e => new Date(e.start_time) > now)
   let menuBarTitle = ''
-  if (upcomingEvent) {
-    menuBarTitle = formatMenuBarCountdown(upcomingEvent)
+  if (eventForCountdown) {
+    menuBarTitle = formatMenuBarCountdown(eventForCountdown)
   }
 
   // Set tray title in Rust
@@ -141,32 +156,8 @@ async function refreshTrayDisplay() {
     console.warn('[desktopBridge] set_tray_title failed:', err)
   }
 
-  // 3. Notifications: 5 minutes before and 1 minute before (Granola-style)
-  for (const event of activeMeetings) {
-    const start = new Date(event.start_time)
-    const diffMs = start.getTime() - now.getTime()
-    const title = event.meeting_title || 'Meeting'
-
-    // 5-minute heads-up: fire once when event is 1–5 min away
-    if (diffMs <= 5 * 60_000 && diffMs > 0) {
-      if (!_notifiedAt5min.has(event.event_id)) {
-        _notifiedAt5min.add(event.event_id)
-        const minLeft = Math.ceil(diffMs / 60_000)
-        void notify(
-          `"${title}" starts in ${minLeft} min`,
-          event.meeting_link ? `Join: ${event.meeting_link}` : 'Open Pnyx to start recording'
-        )
-      }
-    }
-
-    // 1-minute alert: fire once when the meeting is about to start
-    if (diffMs <= 60_000 && diffMs >= -30_000) {
-      if (!_notifiedAt1min.has(event.event_id)) {
-        _notifiedAt1min.add(event.event_id)
-        void notify(`"${title}" is starting now`, 'Open Pnyx to capture the meeting')
-      }
-    }
-  }
+  // Calendar start-time notifications are handled by the Rust background thread
+  // in lib.rs — JS timers are throttled by WKWebView when the window is hidden.
 }
 
 /** Fetch native EventKit events and merge with backend API events */
@@ -209,10 +200,19 @@ export async function syncCalendarEvents() {
   // Purge notification state for events that no longer appear in the combined list
   // so rescheduled meetings re-notify at their new time.
   const freshIds = new Set(freshEvents.map(e => e.event_id))
-  for (const id of [..._notifiedAt5min]) { if (!freshIds.has(id)) _notifiedAt5min.delete(id) }
-  for (const id of [..._notifiedAt1min]) { if (!freshIds.has(id)) _notifiedAt1min.delete(id) }
+  for (const id of [..._notifiedAtStart]) { if (!freshIds.has(id)) _notifiedAtStart.delete(id) }
 
   _cachedEvents = freshEvents
+
+  // Push to Rust so the notification thread sees Google Calendar events.
+  // (EventKit only sees Apple Calendar, not Google Calendar.)
+  if (isDesktop()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('store_upcoming_events', { events: freshEvents })
+    } catch { /* ignore */ }
+  }
+
   await refreshTrayDisplay()
 }
 
@@ -224,33 +224,74 @@ export interface DetectedMeeting {
 
 /** Initialize tray updates & listen for Tauri events */
 export async function initDesktopBridge(
-  onOpenMeeting?: (meetingId: string) => void,
+  onTrayMeetingClick?: (title: string) => void,
   onMeetingDetected?: (meeting: DetectedMeeting) => void,
+  onStartRecording?: (title?: string) => void,
+  onOpenApp?: () => void,
 ): Promise<void> {
   if (!isDesktop() || _bridgeInitialized) return
   _bridgeInitialized = true
+
+  // Register "Take Notes" action button for all meeting notifications.
+  try {
+    await registerActionTypes([{
+      id: 'MEETING',
+      actions: [{ id: 'TAKE_NOTES', title: 'Take Notes', foreground: true }],
+    }])
+    await onAction((notification) => {
+      // Fires on: action button click ("TAKE_NOTES") OR plain notification body tap
+      if (notification.actionTypeId === 'MEETING' || (notification as unknown as Record<string, unknown>)['actionId'] === 'TAKE_NOTES') {
+        const title = _lastNotifiedTitle
+        _lastNotifiedTitle = ''
+        void (async () => {
+          try {
+            const { invoke } = await import('@tauri-apps/api/core')
+            await invoke('open_main_window')
+          } catch { /* ignore */ }
+          onStartRecording?.(title || undefined)
+        })()
+      }
+    })
+  } catch (err) {
+    console.warn('[desktopBridge] registerActionTypes failed:', err)
+  }
 
   // 1. Listen for events from Tauri menu actions + meeting detection
   try {
     const { listen } = await import('@tauri-apps/api/event')
 
     await listen<string>('tray://open-meeting', event => {
-      const meetingId = event.payload
-      if (onOpenMeeting) {
-        onOpenMeeting(meetingId)
-      } else {
-        window.location.href = `/settings?tab=Calendar`
+      const eventId = event.payload
+      const calEvent = _cachedEvents.find(e => e.event_id === eventId)
+      const title = calEvent?.meeting_title || ''
+      if (onTrayMeetingClick) {
+        onTrayMeetingClick(title)
       }
+    })
+
+    await listen('tray://open-app', () => {
+      onOpenApp?.()
+    })
+
+    // Rust fires this when a calendar meeting starts — store title for onAction handler.
+    await listen<string>('calendar://meeting-starting', (event) => {
+      _lastNotifiedTitle = event.payload
+    })
+
+    // Rust emits this when the window gains focus AND there's a pending notification
+    // title — i.e. the user tapped the notification body to open the app.
+    await listen<string>('calendar://notification-tapped', (event) => {
+      const title = event.payload
+      if (title) onStartRecording?.(title)
     })
 
     // Non-calendar meeting detection (Zoom/Teams launch or Google Meet window)
     await listen<DetectedMeeting>('meeting://detected', event => {
       const meeting = event.payload
-      // Always fire a system notification (like Granola) so the user sees it
-      // even when Pnyx is in the background or behind other windows.
       void notify(
         `Looks like you're in a ${meeting.source} meeting`,
-        'Open Pnyx to start recording'
+        'Open Pnyx to start recording',
+        'MEETING',
       )
       if (onMeetingDetected) {
         onMeetingDetected(meeting)
@@ -266,6 +307,11 @@ export async function initDesktopBridge(
       const { invoke } = await import('@tauri-apps/api/core')
       const active = await invoke<DetectedMeeting[]>('check_active_meetings')
       for (const meeting of active) {
+        void notify(
+          `Looks like you're in a ${meeting.source} meeting`,
+          'Open Pnyx to start recording',
+          'MEETING',
+        )
         if (onMeetingDetected) onMeetingDetected(meeting)
       }
     } catch { /* ignore */ }
@@ -275,12 +321,30 @@ export async function initDesktopBridge(
   void requestNotificationPermission()
   void requestCalendarAccess()
 
-  // 3. Start syncing calendar events (poll: every 30 seconds)
+  // 3. Start syncing calendar events (poll: every 10 seconds so new events appear quickly)
   await syncCalendarEvents()
-  _slowTimerId = setInterval(syncCalendarEvents, 30 * 1000)
+  _slowTimerId = setInterval(syncCalendarEvents, 10 * 1000)
 
-  // 4. Start fast updates for the menu bar countdown (poll: every 30 seconds)
-  _fastTimerId = setInterval(refreshTrayDisplay, 30 * 1000)
+  // 4. Update menu bar countdown every 10 seconds so "Xm left" stays accurate
+  _fastTimerId = setInterval(refreshTrayDisplay, 10 * 1000)
+}
+
+/** Currently active calendar event (started, not yet ended), or null */
+export function getActiveCalendarEvent(): CalendarEvent | null {
+  const now = new Date()
+  return _cachedEvents.find(e => {
+    if (new Date(e.start_time) > now) return false
+    if (e.end_time && new Date(e.end_time) < now) return false
+    return true
+  }) ?? null
+}
+
+/** Next upcoming calendar event (not yet started), or null */
+export function getUpcomingCalendarEvent(): CalendarEvent | null {
+  const now = new Date()
+  return _cachedEvents
+    .filter(e => new Date(e.start_time) > now)
+    .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime())[0] ?? null
 }
 
 /** Clear timers on app unload */
@@ -350,7 +414,7 @@ export async function requestNotificationPermission(): Promise<boolean> {
 }
 
 /** Send a native OS notification. Requests permission if not already granted. */
-export async function notify(title: string, body: string): Promise<void> {
+export async function notify(title: string, body: string, actionTypeId?: string): Promise<void> {
   if (!isDesktop()) return
   try {
     const { invoke } = await import('@tauri-apps/api/core')
@@ -363,7 +427,14 @@ export async function notify(title: string, body: string): Promise<void> {
     }
 
     if (hasPermission) {
-      await invoke('plugin:notification|notify', { options: { title, body, id: Math.floor(Math.random() * 2_147_483_647) } })
+      await invoke('plugin:notification|notify', {
+        options: {
+          title,
+          body,
+          id: Math.floor(Math.random() * 2_147_483_647),
+          ...(actionTypeId ? { actionTypeId } : {}),
+        },
+      })
     }
   } catch (err) {
     console.warn('[desktopBridge] notify failed:', err)
