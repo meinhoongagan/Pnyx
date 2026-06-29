@@ -241,6 +241,51 @@ fn open_main_window(app: tauri::AppHandle) -> Result<(), String> {
   Ok(())
 }
 
+#[tauri::command]
+fn show_overlay(app: tauri::AppHandle) -> Result<(), String> {
+  // If already exists, just show it
+  if let Some(win) = app.get_webview_window("overlay") {
+    win.show().map_err(|e| e.to_string())?;
+    return Ok(());
+  }
+
+  let win = tauri::WebviewWindowBuilder::new(
+    &app,
+    "overlay",
+    tauri::WebviewUrl::App("/overlay".into()),
+  )
+  .title("Pnyx Recording")
+  .always_on_top(true)
+  .decorations(false)
+  .transparent(true)
+  .resizable(false)
+  .inner_size(240.0, 54.0)
+  .skip_taskbar(true)
+  .build()
+  .map_err(|e| e.to_string())?;
+
+  // Centre horizontally, place below macOS menu bar (~32pt)
+  if let Ok(Some(monitor)) = app.primary_monitor() {
+    let sf = monitor.scale_factor();
+    let sw = monitor.size().width as f64;
+    let ww = 240.0 * sf;
+    let x = ((sw - ww) / 2.0) as i32;
+    let y = (32.0 * sf) as i32;
+    win.set_position(tauri::PhysicalPosition::new(x, y))
+      .map_err(|e| e.to_string())?;
+  }
+
+  Ok(())
+}
+
+#[tauri::command]
+fn hide_overlay(app: tauri::AppHandle) -> Result<(), String> {
+  if let Some(win) = app.get_webview_window("overlay") {
+    win.hide().map_err(|e| e.to_string())?;
+  }
+  Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
@@ -369,6 +414,8 @@ pub fn run() {
       update_tray_meetings,
       set_tray_title,
       open_main_window,
+      show_overlay,
+      hide_overlay,
       store_upcoming_events,
       #[cfg(target_os = "macos")]
       calendar_monitor::calendar_access_status,
@@ -388,6 +435,8 @@ pub fn run() {
     // Hide the window on close instead of quitting — tray stays alive.
     // The user quits via Tray → Quit, which calls app.exit(0).
     .on_window_event(|window, event| {
+      // Overlay has no decorations and no notification logic — skip it.
+      if window.label() == "overlay" { return; }
       match event {
         tauri::WindowEvent::CloseRequested { api, .. } => {
           api.prevent_close();

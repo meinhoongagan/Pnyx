@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as RecordingRouteImport } from './routes/recording'
+import { Route as OverlayRouteImport } from './routes/overlay'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as MeetingMeetingIdRouteImport } from './routes/meeting/$meetingId'
@@ -24,6 +25,11 @@ const SettingsRoute = SettingsRouteImport.update({
 const RecordingRoute = RecordingRouteImport.update({
   id: '/recording',
   path: '/recording',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OverlayRoute = OverlayRouteImport.update({
+  id: '/overlay',
+  path: '/overlay',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LoginRoute = LoginRouteImport.update({
@@ -50,6 +56,7 @@ const ApiAuthCallbackGoogleRoute = ApiAuthCallbackGoogleRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
+  '/overlay': typeof OverlayRoute
   '/recording': typeof RecordingRoute
   '/settings': typeof SettingsRoute
   '/meeting/$meetingId': typeof MeetingMeetingIdRoute
@@ -58,6 +65,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
+  '/overlay': typeof OverlayRoute
   '/recording': typeof RecordingRoute
   '/settings': typeof SettingsRoute
   '/meeting/$meetingId': typeof MeetingMeetingIdRoute
@@ -67,6 +75,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
+  '/overlay': typeof OverlayRoute
   '/recording': typeof RecordingRoute
   '/settings': typeof SettingsRoute
   '/meeting/$meetingId': typeof MeetingMeetingIdRoute
@@ -77,6 +86,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/login'
+    | '/overlay'
     | '/recording'
     | '/settings'
     | '/meeting/$meetingId'
@@ -85,6 +95,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/login'
+    | '/overlay'
     | '/recording'
     | '/settings'
     | '/meeting/$meetingId'
@@ -93,6 +104,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/login'
+    | '/overlay'
     | '/recording'
     | '/settings'
     | '/meeting/$meetingId'
@@ -102,6 +114,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   LoginRoute: typeof LoginRoute
+  OverlayRoute: typeof OverlayRoute
   RecordingRoute: typeof RecordingRoute
   SettingsRoute: typeof SettingsRoute
   MeetingMeetingIdRoute: typeof MeetingMeetingIdRoute
@@ -122,6 +135,13 @@ declare module '@tanstack/react-router' {
       path: '/recording'
       fullPath: '/recording'
       preLoaderRoute: typeof RecordingRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/overlay': {
+      id: '/overlay'
+      path: '/overlay'
+      fullPath: '/overlay'
+      preLoaderRoute: typeof OverlayRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/login': {
@@ -158,6 +178,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   LoginRoute: LoginRoute,
+  OverlayRoute: OverlayRoute,
   RecordingRoute: RecordingRoute,
   SettingsRoute: SettingsRoute,
   MeetingMeetingIdRoute: MeetingMeetingIdRoute,

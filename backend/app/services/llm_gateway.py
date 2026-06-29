@@ -39,13 +39,14 @@ import time
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 try:
-    from ..model_config import GEMINI_DEFAULT_MODEL, OPENAI_DEFAULT_MODEL
+    from ..model_config import GEMINI_DEFAULT_MODEL, OPENAI_DEFAULT_MODEL, GEMINI_MODEL_CHAIN
 except (ImportError, ValueError):
     try:
-        from model_config import GEMINI_DEFAULT_MODEL, OPENAI_DEFAULT_MODEL
+        from model_config import GEMINI_DEFAULT_MODEL, OPENAI_DEFAULT_MODEL, GEMINI_MODEL_CHAIN
     except (ImportError, ValueError):
         GEMINI_DEFAULT_MODEL = os.getenv("GEMINI_DEFAULT_MODEL", "gemini-3.5-flash")
         OPENAI_DEFAULT_MODEL = os.getenv("OPENAI_DEFAULT_MODEL", "gpt-4o")
+        GEMINI_MODEL_CHAIN = [GEMINI_DEFAULT_MODEL, "gemini-2.5-flash", "gemini-2.0-flash"]
 
 try:
     from .gemini_client import (
@@ -522,17 +523,38 @@ class LLMGateway:
                 config.setdefault("max_output_tokens", max_tokens)
             if json_mode:
                 config.setdefault("response_mime_type", "application/json")
-            text = await generate_content_text_async(
-                api_key=api_key, model=model, contents=prompt, config=config
-            )
-            # Gemini wrapper doesn't expose usage; estimate from character count
-            if track_llm_call and _task:
-                input_tok = len(prompt) // 4
-                output_tok = len(text) // 4
-                track_llm_call(task=_task, provider=provider, model=model,
-                                input_tokens=input_tok, output_tokens=output_tok,
-                                user_email=_user_email)
-            return text
+            # Build model chain: start from the requested model, then fill in
+            # remaining GEMINI_MODEL_CHAIN entries not yet tried.
+            _tried = {model}
+            _model_chain = [model] + [m for m in GEMINI_MODEL_CHAIN if m not in _tried]
+            _last_exc: Optional[BaseException] = None
+            for _m in _model_chain:
+                try:
+                    text = await generate_content_text_async(
+                        api_key=api_key, model=_m, contents=prompt, config=config
+                    )
+                    if _m != model:
+                        logger.warning(
+                            "[LLMGateway] Gemini model '%s' not found — used '%s' instead",
+                            model, _m,
+                        )
+                    if track_llm_call and _task:
+                        track_llm_call(task=_task, provider=provider, model=_m,
+                                        input_tokens=len(prompt) // 4,
+                                        output_tokens=len(text) // 4,
+                                        user_email=_user_email)
+                    return text
+                except Exception as exc:  # noqa: BLE001
+                    if classify_error(exc) == "model_not_found" and _m != _model_chain[-1]:
+                        logger.warning(
+                            "[LLMGateway] Gemini model '%s' not found — trying '%s'",
+                            _m, _model_chain[_model_chain.index(_m) + 1],
+                        )
+                        _last_exc = exc
+                        continue
+                    raise  # non-model-not-found errors, or last model: bubble up
+            assert _last_exc is not None
+            raise _last_exc  # exhausted model chain
 
         if provider in ("openai", "groq"):
             client = (
@@ -601,10 +623,34 @@ class LLMGateway:
                 config.setdefault("temperature", temperature)
             if max_tokens is not None:
                 config.setdefault("max_output_tokens", max_tokens)
-            async for chunk in stream_content_text_async(
-                api_key=api_key, model=model, contents=prompt, config=config
-            ):
-                yield chunk
+            _tried = {model}
+            _model_chain = [model] + [m for m in GEMINI_MODEL_CHAIN if m not in _tried]
+            for _m in _model_chain:
+                _emitted_any = False
+                try:
+                    async for chunk in stream_content_text_async(
+                        api_key=api_key, model=_m, contents=prompt, config=config
+                    ):
+                        _emitted_any = True
+                        yield chunk
+                    if _m != model:
+                        logger.warning(
+                            "[LLMGateway] Gemini stream: model '%s' not found — streamed via '%s'",
+                            model, _m,
+                        )
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    if (
+                        not _emitted_any
+                        and classify_error(exc) == "model_not_found"
+                        and _m != _model_chain[-1]
+                    ):
+                        logger.warning(
+                            "[LLMGateway] Gemini stream: model '%s' not found — trying '%s'",
+                            _m, _model_chain[_model_chain.index(_m) + 1],
+                        )
+                        continue
+                    raise
             return
 
         if provider in ("openai", "groq"):

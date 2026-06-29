@@ -63,6 +63,7 @@ export interface StreamingCallbacks {
   onError?: (error: Error, code?: string) => void;
   onConnected?: (sessionId: string) => void;
   onDisconnected?: () => void;
+  onReconnecting?: (attempt: number, maxAttempts: number) => void;
 }
 
 import { wsUrl } from './config';
@@ -331,6 +332,7 @@ export class AudioStreamClient {
         this.reconnectAttempts++;
         const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 10000);
         console.warn(`[AudioStream] Connection failed. Retrying in ${delay}ms (Attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`);
+        this.callbacks.onReconnecting?.(this.reconnectAttempts, this.maxReconnectAttempts);
         await new Promise(r => setTimeout(r, delay));
         return this.connectWithRetry();
       } else {
@@ -491,6 +493,7 @@ export class AudioStreamClient {
           !this.intentionalClose &&
           (event.code === 1000 || event.code === 1006 || event.code === 1008 || !event.wasClean);
         if (shouldReconnect && !this.reconnectInFlight) {
+          this.callbacks.onReconnecting?.(1, this.maxReconnectAttempts);
           this.reconnectInFlight = this.connectWithRetry()
             .catch(() => {
               void this.stop(); // Give up if retry fails

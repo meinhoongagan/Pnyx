@@ -24,7 +24,7 @@ function formatElapsed(secs: number): string {
 
 export function RecordingPage() {
   const navigate = useNavigate()
-  const { status, meetingTitle, startedAt, transcript, insights, error, startRecording, stopRecording, pauseRecording, resumeRecording, clearError } = useRecording()
+  const { status, meetingTitle, reconnecting, startedAt, transcript, insights, error, startRecording, stopRecording, pauseRecording, resumeRecording, clearError } = useRecording()
 
   // Local UI state
   const [transcriptCollapsed, setTranscriptCollapsed] = useState(true)
@@ -73,7 +73,7 @@ export function RecordingPage() {
         <div className="flex items-center justify-between px-6 py-[18px] border-b flex-none" style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
           <div className="flex flex-col gap-[6px]">
             <div className="flex items-center gap-[9px]">
-              {status === 'connecting' ? (
+              {status === 'connecting' || reconnecting ? (
                 <div className="w-[9px] h-[9px] rounded-full animate-pulse" style={{ background: '#febc2e' }} />
               ) : status === 'error' ? (
                 <AlertCircle size={16} color="#ff453a" />
@@ -81,7 +81,7 @@ export function RecordingPage() {
                 <span className="w-[9px] h-[9px] rounded-full animate-rec-pulse" style={{ background: '#ff453a' }} />
               )}
               <span className="text-[14px] font-medium">
-                {status === 'connecting' ? 'Connecting…' : status === 'error' ? 'Error' : meetingTitle}
+                {status === 'connecting' ? 'Connecting…' : reconnecting ? 'Reconnecting…' : status === 'error' ? 'Error' : meetingTitle}
               </span>
             </div>
             <span className="text-[12px] font-mono" style={{ color: 'rgba(255,255,255,0.35)' }}>{formatElapsed(elapsed)}</span>

@@ -18,6 +18,20 @@ import os
 #   GEMINI_DEFAULT_MODEL=gemini-3.5-flash
 GEMINI_DEFAULT_MODEL: str = os.getenv("GEMINI_DEFAULT_MODEL", "gemini-3.5-flash")
 
+# Ordered list of Gemini models to try before giving up on Gemini entirely.
+# The gateway retries within this chain on model_not_found errors (e.g. a model
+# is renamed or not yet rolled out to the account). Order: newest → oldest.
+_seen: set = set()
+GEMINI_MODEL_CHAIN: list = [
+    m for m in [
+        GEMINI_DEFAULT_MODEL,
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+    ]
+    if not (m in _seen or _seen.add(m))  # deduplicate while preserving order
+]
+del _seen
+
 # Default OpenAI model used as the fallback tier in the LLM gateway
 # (services/llm_gateway.py). Override via:
 #   OPENAI_DEFAULT_MODEL=gpt-4o

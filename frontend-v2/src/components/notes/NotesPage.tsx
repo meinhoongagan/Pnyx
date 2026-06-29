@@ -99,6 +99,8 @@ export function NotesPage() {
   const [transcriptSearch, setTranscriptSearch] = useState('')
   const [editDraft, setEditDraft] = useState('')
   const editRef = useRef<HTMLTextAreaElement>(null)
+  const [titleEditing, setTitleEditing] = useState(false)
+  const [titleDraft, setTitleDraft] = useState('')
 
   const [displayedMarkdown, setDisplayedMarkdown] = useState<string>('')
   const animRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -126,6 +128,23 @@ export function NotesPage() {
       setIsEditing(false)
     },
   })
+
+  const saveTitleMutation = useMutation({
+    mutationFn: (newTitle: string) =>
+      api.post('/save-meeting-title', { meeting_id: meetingId, title: newTitle }),
+    onSuccess: (_data, newTitle) => {
+      queryClient.setQueryData<MeetingDetail>(['meeting', meetingId], old =>
+        old ? { ...old, title: newTitle } : old
+      )
+      setTitleEditing(false)
+    },
+  })
+
+  function commitTitle() {
+    const clean = titleDraft.trim()
+    if (clean && clean !== meeting?.title) saveTitleMutation.mutate(clean)
+    else setTitleEditing(false)
+  }
 
   const { data: meeting, isLoading } = useQuery({
     queryKey: ['meeting', meetingId],
@@ -294,7 +313,26 @@ export function NotesPage() {
         {/* Document body */}
         <div className="flex-1 overflow-y-auto">
           <div className="max-w-[760px] mx-auto px-8 pt-10 pb-20">
-            <h1 className="text-[30px] font-bold tracking-tight leading-[1.2] m-0">{meeting?.title ?? 'Untitled Meeting'}</h1>
+            {titleEditing ? (
+              <input
+                autoFocus
+                value={titleDraft}
+                onChange={e => setTitleDraft(e.target.value)}
+                onBlur={commitTitle}
+                onKeyDown={e => { if (e.key === 'Enter') commitTitle(); if (e.key === 'Escape') setTitleEditing(false) }}
+                className="text-[30px] font-bold tracking-tight leading-[1.2] bg-transparent border-none outline-none w-full"
+                style={{ color: '#fff', borderBottom: '1px solid rgba(255,255,255,0.2)', padding: '0 0 2px' }}
+              />
+            ) : (
+              <h1
+                className="text-[30px] font-bold tracking-tight leading-[1.2] m-0 cursor-text group"
+                title="Click to rename"
+                onClick={() => { setTitleDraft(meeting?.title ?? ''); setTitleEditing(true) }}
+              >
+                {meeting?.title ?? 'Untitled Meeting'}
+                <Pencil size={14} className="inline-block ml-2 opacity-0 group-hover:opacity-30 transition-opacity align-middle" />
+              </h1>
+            )}
             <div className="text-[13.5px] mt-2" style={{ color: 'rgba(255,255,255,0.38)' }}>
               {[dateStr, hasTranscript ? `${meeting!.transcripts.length} segments` : ''].filter(Boolean).join(' · ')}
             </div>

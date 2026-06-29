@@ -16,9 +16,9 @@ export const Route = createRootRoute({
 
 function AppShell() {
   const location = useRouterState({ select: s => s.location.pathname })
-  const isLoginPage = location === '/login'
 
-  if (isLoginPage) {
+  // Overlay window: bare component, no layout, no providers
+  if (location === '/overlay' || location === '/login') {
     return <Outlet />
   }
 

@@ -1,8 +1,22 @@
 import { createContext, useContext, useRef, useState, useCallback, useEffect } from 'react'
 import { AudioStreamClient, type StreamingCallbacks } from '@/lib/AudioStreamClient'
 import { setTrayState } from '@/lib/desktopBridge'
+import { isDesktop } from '@/lib/platform'
 import { api } from '@/lib/api'
 import { getToken } from '@/lib/auth'
+
+async function showOverlay() {
+  if (!isDesktop()) return
+  try { const { invoke } = await import('@tauri-apps/api/core'); await invoke('show_overlay') } catch { /* ignore */ }
+}
+async function hideOverlay() {
+  if (!isDesktop()) return
+  try { const { invoke } = await import('@tauri-apps/api/core'); await invoke('hide_overlay') } catch { /* ignore */ }
+}
+async function emitOverlayState(payload: object) {
+  if (!isDesktop()) return
+  try { const { emit } = await import('@tauri-apps/api/event'); await emit('overlay://state', payload) } catch { /* ignore */ }
+}
 
 export interface TranscriptLine {
   text: string
@@ -25,6 +39,7 @@ interface RecordingContextValue {
   meetingId: string | null
   meetingTitle: string
   status: 'idle' | 'connecting' | 'recording' | 'paused' | 'error'
+  reconnecting: boolean
   startedAt: number | null
   transcript: TranscriptLine[]
   insights: InsightCard[]
@@ -33,6 +48,7 @@ interface RecordingContextValue {
   stopRecording: () => Promise<string | null>
   pauseRecording: () => Promise<void>
   resumeRecording: () => Promise<void>
+  updateTitle: (title: string) => void
   clearError: () => void
 }
 
@@ -42,6 +58,13 @@ export function useRecording(): RecordingContextValue {
   const ctx = useContext(RecordingContext)
   if (!ctx) throw new Error('useRecording must be used inside RecordingProvider')
   return ctx
+}
+
+function makeDefaultTitle(): string {
+  const now = new Date()
+  const date = now.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  const time = now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+  return `Meeting · ${date}, ${time}`
 }
 
 function mapEventType(t: string): InsightCard['kind'] {
@@ -74,6 +97,7 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
   const [meetingId, setMeetingId] = useState<string | null>(null)
   const [meetingTitle, setMeetingTitle] = useState<string>('Live Meeting')
   const [status, setStatus] = useState<'idle' | 'connecting' | 'recording' | 'paused' | 'error'>('idle')
+  const [reconnecting, setReconnecting] = useState(false)
   const [startedAt, setStartedAt] = useState<number | null>(null)
   const [transcript, setTranscript] = useState<TranscriptLine[]>([])
   const [insights, setInsights] = useState<InsightCard[]>([])
@@ -83,6 +107,8 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
   const meetingIdRef = useRef<string | null>(null)
   const meetingTitleRef = useRef<string>('Live Meeting')
   const transcriptRef = useRef<TranscriptLine[]>([])
+  const startedAtRef = useRef<number | null>(null)
+  const statusRef = useRef<'idle' | 'connecting' | 'recording' | 'paused' | 'error'>('idle')
 
   // Keep ref in sync for stable reads in callbacks/stopRecording
   const updateTranscript = useCallback((updater: (prev: TranscriptLine[]) => TranscriptLine[]) => {
@@ -97,9 +123,15 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     onConnected: (sid) => {
       meetingIdRef.current = sid
       setMeetingId(sid)
+      statusRef.current = 'recording'
       setStatus('recording')
-      setStartedAt(Date.now())
+      setReconnecting(false)
+      const now = Date.now()
+      startedAtRef.current = now
+      setStartedAt(now)
       void setTrayState('recording')
+      void showOverlay()
+      void emitOverlayState({ status: 'recording', startedAt: now, title: meetingTitleRef.current })
     },
     onPartial: (text) => {
       updateTranscript(prev => [
@@ -137,13 +169,23 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
           : [...prev, { id: iv.id, kind: mapPriority(iv.priority), title: iv.headline, detail: iv.body }]
       )
     },
+    onReconnecting: () => {
+      setReconnecting(true)
+    },
     onError: (err) => {
+      setReconnecting(false)
       setStatus('error')
       setError(err.message)
       void setTrayState('idle')
     },
     onDisconnected: () => {},
   }), [updateTranscript])
+
+  const updateTitle = useCallback((title: string) => {
+    const clean = title.trim() || 'Live Meeting'
+    meetingTitleRef.current = clean
+    setMeetingTitle(clean)
+  }, [])
 
   const startRecording = useCallback(async (title?: string) => {
     if (clientRef.current) return
@@ -153,8 +195,9 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
       setStatus('error')
       return
     }
-    meetingTitleRef.current = title || 'Live Meeting'
-    setMeetingTitle(title || 'Live Meeting')
+    const resolvedTitle = title || makeDefaultTitle()
+    meetingTitleRef.current = resolvedTitle
+    setMeetingTitle(resolvedTitle)
     setStatus('connecting')
     setError(null)
     const client = new AudioStreamClient()
@@ -173,6 +216,7 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     if (clientRef.current && status === 'recording') {
       await clientRef.current.pause()
       setStatus('paused')
+      void emitOverlayState({ status: 'paused' })
     }
   }, [status])
 
@@ -180,6 +224,7 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     if (clientRef.current && status === 'paused') {
       await clientRef.current.resume()
       setStatus('recording')
+      void emitOverlayState({ status: 'recording' })
     }
   }, [status])
 
@@ -195,8 +240,11 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
 
     // Immediate UI reset — mic will be released inside client.stop()
     setStatus('idle')
+    setReconnecting(false)
     setStartedAt(null)
     void setTrayState('idle')
+    void emitOverlayState({ status: 'idle' })
+    void hideOverlay()
     clientRef.current = null
 
     // Stop handshake + save run in background so UI is unblocked
@@ -229,8 +277,8 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     // Clear for next session after handing mid back to caller
     setMeetingId(null)
     meetingIdRef.current = null
-    meetingTitleRef.current = 'Live Meeting'
-    setMeetingTitle('Live Meeting')
+    meetingTitleRef.current = ''
+    setMeetingTitle('')
     setTranscript([])
     transcriptRef.current = []
     setInsights([])
@@ -238,6 +286,39 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
 
     return mid
   }, [])
+
+  // Re-send state when overlay window signals it's ready (handles race on first show)
+  // Also handle button actions from the overlay widget
+  useEffect(() => {
+    if (!isDesktop()) return
+    let unlistenReady: (() => void) | null = null
+    let unlistenAction: (() => void) | null = null
+    import('@tauri-apps/api/event').then(({ listen }) => {
+      listen('overlay://ready', () => {
+        // Overlay just mounted — re-send current state so it's never blank
+        if (clientRef.current) {
+          const startedAt = startedAtRef.current
+          void emitOverlayState({ status: statusRef.current, startedAt, title: meetingTitleRef.current })
+        }
+      }).then(u => { unlistenReady = u })
+
+      listen<{ type: string }>('overlay://action', async (e) => {
+        const type = e.payload.type
+        if (type === 'pause' && clientRef.current) {
+          await clientRef.current.pause()
+          setStatus('paused')
+          void emitOverlayState({ status: 'paused' })
+        } else if (type === 'resume' && clientRef.current) {
+          await clientRef.current.resume()
+          setStatus('recording')
+          void emitOverlayState({ status: 'recording' })
+        } else if (type === 'stop') {
+          void stopRecording()
+        }
+      }).then(u => { unlistenAction = u })
+    })
+    return () => { unlistenReady?.(); unlistenAction?.() }
+  }, [stopRecording])
 
   // Release mic if provider unmounts (e.g. HMR in dev, app close)
   useEffect(() => {
@@ -251,8 +332,8 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <RecordingContext.Provider value={{
-      meetingId, meetingTitle, status, startedAt, transcript, insights, error,
-      startRecording, stopRecording, pauseRecording, resumeRecording,
+      meetingId, meetingTitle, status, reconnecting, startedAt, transcript, insights, error,
+      startRecording, stopRecording, pauseRecording, resumeRecording, updateTitle,
       clearError: () => setError(null),
     }}>
       {children}

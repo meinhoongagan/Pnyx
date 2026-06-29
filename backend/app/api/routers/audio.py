@@ -39,6 +39,7 @@ try:
     from ...services.audio.elevenlabs_realtime import ElevenLabsRealtimeSession
     from ...services.audio.transcription_fallback import TranscriptionFallbackClient
     from ...services.audio.deepgram_realtime import DeepgramRealtimeSession
+    from ...services.audio.realtime_fallback import RealtimeTranscriptionFallbackSession
     from ...services.audio.recorder import (
         get_or_create_recorder,
         stop_recorder,
@@ -62,6 +63,7 @@ except (ImportError, ValueError):
     from services.audio.elevenlabs_realtime import ElevenLabsRealtimeSession
     from services.audio.transcription_fallback import TranscriptionFallbackClient
     from services.audio.deepgram_realtime import DeepgramRealtimeSession
+    from services.audio.realtime_fallback import RealtimeTranscriptionFallbackSession
     from services.audio.recorder import (
         get_or_create_recorder,
         stop_recorder,
@@ -1282,9 +1284,20 @@ async def websocket_streaming_audio(
             # DeepgramRealtimeSession is a drop-in for StreamingTranscriptionManager.
             # It connects lazily on the first audio chunk and streams binary PCM directly.
             # No VAD, no rolling buffer — Deepgram handles server-side VAD.
-            manager = DeepgramRealtimeSession(api_key=deepgram_api_key)
-            streaming_managers[session_id] = manager
-            logger.info("[Streaming] ✅ Session %s started (provider=deepgram realtime, nova-3 multi)", session_id)
+            deepgram_session = DeepgramRealtimeSession(api_key=deepgram_api_key)
+            _el_fallback_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
+            if _el_fallback_key:
+                manager = RealtimeTranscriptionFallbackSession(
+                    primary=deepgram_session,
+                    fallback=ElevenLabsRealtimeSession(api_key=_el_fallback_key),
+                )
+                logger.info(
+                    "[Streaming] ✅ Session %s started (provider=deepgram realtime + ElevenLabs fallback)",
+                    session_id,
+                )
+            else:
+                manager = deepgram_session
+                logger.info("[Streaming] ✅ Session %s started (provider=deepgram realtime, nova-3 multi)", session_id)
 
         elif transcription_provider == "elevenlabs":
             elevenlabs_api_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
