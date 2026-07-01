@@ -45,7 +45,7 @@ interface RecordingContextValue {
   insights: InsightCard[]
   error: string | null
   startRecording: (title?: string) => Promise<void>
-  stopRecording: () => Promise<string | null>
+  stopRecording: (userNotes?: string) => Promise<string | null>
   pauseRecording: () => Promise<void>
   resumeRecording: () => Promise<void>
   updateTitle: (title: string) => void
@@ -228,7 +228,7 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     }
   }, [status])
 
-  const stopRecording = useCallback(async (): Promise<string | null> => {
+  const stopRecording = useCallback(async (userNotes?: string): Promise<string | null> => {
     const mid = meetingIdRef.current
     const client = clientRef.current
     if (!client) return mid
@@ -251,7 +251,8 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     ;(async () => {
       try {
         await client.stop()
-        if (mid && snap.length > 0) {
+        if (mid && (snap.length > 0 || userNotes?.trim())) {
+          // Save transcript segments (may be empty) and any user notes
           await api.post('/save-transcript', {
             meeting_id: mid,
             session_id: mid,
@@ -264,9 +265,10 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
               audio_end_time: line.audio_end_time,
               duration: line.duration,
             })),
+            ...(userNotes?.trim() ? { user_notes: userNotes.trim() } : {}),
           })
         } else if (mid) {
-          // No transcript — delete the empty meeting so it doesn't appear in the sidebar
+          // No transcript and no notes — delete the empty meeting so it doesn't clutter the sidebar
           await api.post('/delete-meeting', { meeting_id: mid }).catch(() => {})
         }
       } catch (e) {

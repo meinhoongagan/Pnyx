@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 40px; height: 130px;
+    background: transparent;
+    overflow: hidden;
+    -webkit-user-select: none;
+  }
+  .pill {
+    position: fixed;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    width: 32px;
+    background: rgba(16,14,24,0.96);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid rgba(255,69,58,0.3);
+    border-radius: 16px;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.6);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 8px 0 6px;
+    gap: 0;
+    cursor: default;
+  }
+  .dot {
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: #ff453a;
+    flex-shrink: 0;
+    margin-bottom: 4px;
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  .dot.paused { animation: none; background: #febc2e; }
+  @keyframes pulse {
+    0%,100% { opacity:1; box-shadow: 0 0 0 0 rgba(255,69,58,0.5); }
+    50% { opacity:0.6; box-shadow: 0 0 0 3px rgba(255,69,58,0); }
+  }
+  .timer {
+    font-family: ui-monospace, monospace;
+    font-size: 9px;
+    color: rgba(255,255,255,0.7);
+    letter-spacing: -0.3px;
+    margin-bottom: 6px;
+  }
+  .sep {
+    width: 16px; height: 1px;
+    background: rgba(255,255,255,0.12);
+    margin-bottom: 3px;
+  }
+  .btn {
+    width: 26px; height: 22px;
+    border-radius: 6px;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    color: rgba(255,255,255,0.5);
+    flex-shrink: 0;
+  }
+  .btn:hover { background: rgba(255,255,255,0.12); color: rgba(255,255,255,0.9); }
+  .btn.red { color: #ff453a; }
+  .btn.red:hover { background: rgba(255,69,58,0.15); }
+  .btn.green { color: #30d158; }
+  svg { pointer-events: none; }
+</style>
+</head>
+<body>
+<div class="pill">
+  <div class="dot" id="dot"></div>
+  <span class="timer" id="timer">00:00</span>
+  <div class="sep"></div>
+  <div class="btn" id="btn-open" title="Open Pnyx">
+    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+  </div>
+  <div class="btn" id="btn-pause" title="Pause">
+    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+  </div>
+  <div class="btn red" id="btn-stop" title="Stop">
+    <svg width="10" height="10" viewBox="0 0 24 24" fill="#ff453a" stroke="none"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+  </div>
+</div>
+
+<script>
+const { invoke } = window.__TAURI__.core;
+const { listen, emit } = window.__TAURI__.event;
+
+let startedAt = null;
+let paused = false;
+let timerInterval = null;
+
+function pad(n) { return String(n).padStart(2,'0'); }
+function fmt(secs) {
+  const h = Math.floor(secs/3600), m = Math.floor((secs%3600)/60), s = secs%60;
+  return h > 0 ? pad(h)+':'+pad(m)+':'+pad(s) : pad(m)+':'+pad(s);
+}
+function tick() {
+  if (!startedAt || paused) return;
+  document.getElementById('timer').textContent = fmt(Math.floor((Date.now()-startedAt)/1000));
+}
+
+function applyState(state) {
+  if (state.status === 'paused') {
+    paused = true;
+    document.getElementById('dot').classList.add('paused');
+    document.getElementById('btn-pause').innerHTML = '<svg width="10" height="10" viewBox="0 0 24 24" fill="#30d158" stroke="none"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+    document.getElementById('btn-pause').className = 'btn green';
+    document.getElementById('btn-pause').title = 'Resume';
+  } else {
+    paused = false;
+    document.getElementById('dot').classList.remove('paused');
+    document.getElementById('btn-pause').innerHTML = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+    document.getElementById('btn-pause').className = 'btn';
+    document.getElementById('btn-pause').title = 'Pause';
+  }
+  if (state.startedAt != null) {
+    startedAt = state.startedAt;
+    clearInterval(timerInterval);
+    timerInterval = setInterval(tick, 1000);
+    tick();
+  }
+}
+
+listen('overlay://state', e => applyState(e.payload));
+emit('overlay://ready', null);
+
+document.getElementById('btn-open').onclick = () => invoke('open_main_window');
+document.getElementById('btn-pause').onclick = () => invoke('overlay_action', { action_type: paused ? 'resume' : 'pause' });
+document.getElementById('btn-stop').onclick  = () => invoke('overlay_action', { action_type: 'stop' });
+</script>
+</body>
+</html>

@@ -5,7 +5,7 @@ mod calendar_monitor;
 #[cfg(target_os = "macos")]
 mod meeting_detector;
 
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Listener, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;
 use audio_capture::{start_system_capture, stop_system_capture};
 use tray::{set_tray_state, update_tray_meetings, set_tray_title};
@@ -24,6 +24,138 @@ struct JsCalEvent {
 }
 
 static JS_EVENTS: OnceLock<Mutex<Vec<JsCalEvent>>> = OnceLock::new();
+
+// Set to true by really_quit so ExitRequested doesn't block the confirmed quit.
+static QUIT_CONFIRMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Whether a recording is currently active — used by the focus handler.
+static OVERLAY_RECORDING: OnceLock<Mutex<bool>> = OnceLock::new();
+fn overlay_recording() -> &'static Mutex<bool> {
+  OVERLAY_RECORDING.get_or_init(|| Mutex::new(false))
+}
+
+// AppKit position for the overlay pill.
+// (x_pts, y_top_show_pts, screen_h_pts) — all in AppKit logical points.
+// y is measured from BOTTOM of screen (AppKit convention).
+// y_top_show_pts = AppKit y of the TOP of the window when visible.
+// screen_h_pts   = full screen height (used to park window above screen top).
+static OVERLAY_APPKIT_POS: OnceLock<Mutex<(f64, f64, f64)>> = OnceLock::new();
+fn overlay_appkit_pos() -> &'static Mutex<(f64, f64, f64)> {
+  OVERLAY_APPKIT_POS.get_or_init(|| Mutex::new((1380.0, 536.0, 900.0)))
+}
+
+// NSPoint / NSRect used for direct AppKit setFrameTopLeftPoint: / frame calls.
+// Imported from objc2_foundation which implements Encode correctly.
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSPoint, NSRect};
+
+// Show or hide the overlay by toggling NSWindow alpha between 1.0 and 0.001.
+// 0.001 is imperceptible to humans but > 0, so WKWebView keeps compositing
+// and the pill is ready to appear instantly.  setFrameTopLeftPoint: is NOT
+// used here because macOS constrains off-screen moves back to the screen
+// edge, which caused the "park above screen" approach to silently fail.
+fn overlay_move(win: &tauri::WebviewWindow<impl tauri::Runtime>, visible: bool) {
+  let alpha: f64 = if visible { 1.0 } else { 0.001 };
+  log::info!("[overlay] move visible={} → alpha={}", visible, alpha);
+
+  #[cfg(target_os = "macos")]
+  {
+    use objc2::runtime::AnyObject;
+    use objc2::msg_send;
+    if let Ok(ptr) = win.ns_window() {
+      let ns_win = ptr as *mut AnyObject;
+      unsafe {
+        let _: () = msg_send![ns_win, setIgnoresMouseEvents: !visible];
+        let _: () = msg_send![ns_win, setAlphaValue: alpha];
+        // Level 8 (NSModalPanelWindowLevel) is always above level-0 app windows,
+        // so NO orderFrontRegardless is needed. Calling it from a background app
+        // causes macOS to activate Pnyx → Focused(true) fires → pill hides.
+        // Just toggling alpha is enough.
+      }
+    }
+  }
+}
+
+// Create the overlay window above the screen so the WebView loads in the
+// background. Called once at startup so there is no timing race when the
+// first recording begins.
+fn create_overlay_window(app: &tauri::AppHandle) {
+  log::info!("[overlay] create_overlay_window: entered");
+  if app.get_webview_window("overlay").is_some() {
+    log::info!("[overlay] create_overlay_window: already exists, skipping");
+    return;
+  }
+  log::info!("[overlay] create_overlay_window: proceeding to build");
+
+  // Use NSScreen.mainScreen.visibleFrame so we automatically avoid the Dock
+  // regardless of whether it's at the bottom, left, or right of the screen.
+  // All coordinates are in AppKit logical points (y from screen bottom).
+  #[cfg(target_os = "macos")]
+  let (x_pts, y_show_top_pts, screen_h_pts) = unsafe {
+    use objc2::runtime::AnyObject;
+    use objc2::msg_send;
+    let ns_class = objc2::class!(NSScreen);
+    let main: *mut AnyObject = msg_send![ns_class, mainScreen];
+    let full: NSRect    = msg_send![main, frame];
+    let vis:  NSRect    = msg_send![main, visibleFrame];
+    let sh = full.size.height;
+    // x: right edge of visible area minus window width (40) minus 8 pt gap
+    let x  = vis.origin.x + vis.size.width - 40.0 - 8.0;
+    // y: centre vertically inside the visible area; compute AppKit top of window
+    let y_bottom = vis.origin.y + (vis.size.height - 130.0) / 2.0;
+    let y_top    = y_bottom + 130.0;
+    log::info!(
+      "[overlay] screen=({:.0}x{:.0}) visible=({:.0},{:.0},{:.0},{:.0}) → pill=({:.0},{:.0})",
+      full.size.width, sh,
+      vis.origin.x, vis.origin.y, vis.size.width, vis.size.height,
+      x, y_top
+    );
+    (x, y_top, sh)
+  };
+
+  #[cfg(not(target_os = "macos"))]
+  let (x_pts, y_show_top_pts, screen_h_pts) = (1380.0_f64, 520.0_f64, 900.0_f64);
+
+  if let Ok(mut g) = overlay_appkit_pos().lock() { *g = (x_pts, y_show_top_pts, screen_h_pts); }
+
+  // Tauri y = screen_h - appkit_y_top (flip from AppKit bottom-origin to Tauri top-origin)
+  let y_tauri = screen_h_pts - y_show_top_pts;
+
+  match tauri::WebviewWindowBuilder::new(
+    app, "overlay", tauri::WebviewUrl::App("overlay.html".into()),
+  )
+  .title("Pnyx Overlay")
+  .decorations(false)
+  .transparent(true)
+  .resizable(false)
+  .inner_size(40.0, 130.0)
+  .skip_taskbar(true)
+  .position(x_pts, y_tauri)
+  .build() {
+    Ok(win) => {
+      #[cfg(target_os = "macos")]
+      {
+        use objc2::runtime::AnyObject;
+        use objc2::msg_send;
+        if let Ok(ptr) = win.ns_window() {
+          let ns_win = ptr as *mut AnyObject;
+          unsafe {
+            // NSStatusWindowLevel (25) — above normal app windows
+            let _: () = msg_send![ns_win, setLevel: 25_i64];
+            // canJoinAllSpaces(1) | fullScreenAuxiliary(256) = 257
+            let _: () = msg_send![ns_win, setCollectionBehavior: 257_u64];
+            // Start invisible; ignoresMouse while hidden so we don't swallow clicks
+            let _: () = msg_send![ns_win, setIgnoresMouseEvents: true];
+            let _: () = msg_send![ns_win, setAlphaValue: 0.001_f64];
+          }
+        }
+      }
+      log::info!("[overlay] startup: window created at ({:.0},{:.0}) Tauri, alpha=0.001", x_pts, y_tauri);
+      let _ = win;
+    }
+    Err(e) => log::error!("[overlay] startup: failed to create window: {}", e),
+  }
+}
 
 fn js_events() -> &'static Mutex<Vec<JsCalEvent>> {
   JS_EVENTS.get_or_init(|| Mutex::new(Vec::new()))
@@ -131,6 +263,31 @@ fn ping() -> String {
   "pong".to_string()
 }
 
+#[tauri::command]
+fn really_quit(app: tauri::AppHandle) {
+  QUIT_CONFIRMED.store(true, std::sync::atomic::Ordering::SeqCst);
+  app.exit(0);
+}
+
+/// Switch the macOS activation policy.
+/// `.accessory` (1): removes Dock icon + Cmd+Tab + app menu → Cmd+Q can't quit the app.
+/// `.regular`   (0): standard app with Dock icon and app menu.
+/// Must be called on the main thread.
+#[cfg(target_os = "macos")]
+pub fn set_activation_policy(accessory: bool) {
+  use objc2::class;
+  use objc2::msg_send;
+  use objc2::runtime::AnyObject;
+  let policy: isize = if accessory { 1 } else { 0 };
+  unsafe {
+    let cls = class!(NSApplication);
+    let ns_app: *mut AnyObject = msg_send![cls, sharedApplication];
+    if !ns_app.is_null() {
+      let _: () = msg_send![ns_app, setActivationPolicy: policy];
+    }
+  }
+}
+
 fn url_decode(s: &str) -> String {
   let bytes = s.as_bytes();
   let mut out: Vec<u8> = Vec::with_capacity(s.len());
@@ -234,6 +391,10 @@ fn start_oauth_listener(app: tauri::AppHandle) -> Result<u16, String> {
 
 #[tauri::command]
 fn open_main_window(app: tauri::AppHandle) -> Result<(), String> {
+  // Switch back to regular before showing so the Dock icon reappears.
+  // run_on_main_thread queues before w.show() (both go to the same event loop).
+  #[cfg(target_os = "macos")]
+  app.run_on_main_thread(|| set_activation_policy(false)).ok();
   if let Some(w) = app.get_webview_window("main") {
     w.show().map_err(|e| e.to_string())?;
     w.set_focus().map_err(|e| e.to_string())?;
@@ -243,47 +404,36 @@ fn open_main_window(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn show_overlay(app: tauri::AppHandle) -> Result<(), String> {
-  // If already exists, just show it
-  if let Some(win) = app.get_webview_window("overlay") {
-    win.show().map_err(|e| e.to_string())?;
-    return Ok(());
+  log::info!("[overlay] show_overlay called");
+  if let Ok(mut r) = overlay_recording().lock() { *r = true; }
+  // Window was pre-created at startup. Nothing else to do here —
+  // overlay_move(true) will be called by the Focused(false) handler when
+  // the user actually switches to another app.
+  if app.get_webview_window("overlay").is_none() {
+    // Fallback: re-create if somehow destroyed
+    create_overlay_window(&app);
   }
-
-  let win = tauri::WebviewWindowBuilder::new(
-    &app,
-    "overlay",
-    tauri::WebviewUrl::App("/overlay".into()),
-  )
-  .title("Pnyx Recording")
-  .always_on_top(true)
-  .decorations(false)
-  .transparent(true)
-  .resizable(false)
-  .inner_size(240.0, 54.0)
-  .skip_taskbar(true)
-  .build()
-  .map_err(|e| e.to_string())?;
-
-  // Centre horizontally, place below macOS menu bar (~32pt)
-  if let Ok(Some(monitor)) = app.primary_monitor() {
-    let sf = monitor.scale_factor();
-    let sw = monitor.size().width as f64;
-    let ww = 240.0 * sf;
-    let x = ((sw - ww) / 2.0) as i32;
-    let y = (32.0 * sf) as i32;
-    win.set_position(tauri::PhysicalPosition::new(x, y))
-      .map_err(|e| e.to_string())?;
-  }
-
   Ok(())
 }
 
 #[tauri::command]
 fn hide_overlay(app: tauri::AppHandle) -> Result<(), String> {
+  log::info!("[overlay] hide_overlay called");
+  if let Ok(mut r) = overlay_recording().lock() { *r = false; }
   if let Some(win) = app.get_webview_window("overlay") {
-    win.hide().map_err(|e| e.to_string())?;
+    overlay_move(&win, false);
   }
   Ok(())
+}
+
+/// Relay an action (pause/resume/stop) from the overlay webview to the main
+/// window. Direct JS cross-window emit is unreliable in Tauri v2 — going
+/// through Rust guarantees delivery.
+#[tauri::command]
+fn overlay_action(app: tauri::AppHandle, action_type: String) -> Result<(), String> {
+  log::info!("[overlay] overlay_action: {}", action_type);
+  app.emit_to("main", "overlay://action", serde_json::json!({ "type": action_type }))
+    .map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -312,6 +462,10 @@ pub fn run() {
       });
 
       tray::setup_tray(app.handle())?;
+
+      // Pre-create overlay window so /overlay route is fully loaded before
+      // the first recording starts. Parked above the screen (y=-300).
+      create_overlay_window(app.handle());
 
       // Register "MEETING" notification category with "Take Notes" action button.
       // Must happen before any notification fires. Persists in the OS across launches.
@@ -366,27 +520,17 @@ pub fn run() {
                   if diff <= 0 && diff >= -300 {
                     if !seen.contains(&ev.event_id) {
                       seen.insert(ev.event_id.clone());
-                      let body = "Open Pnyx to capture the meeting".to_string();
-                      let title_str = format!("\"{}\" is starting now", ev.meeting_title);
+                      let body = "Tap to start capturing.".to_string();
+                      let title_str = format!("{} is starting now", ev.meeting_title);
                       log::info!("[notif] firing notification: {:?}", title_str);
                       // Store title so we can start recording when user taps notification.
                       if let Ok(mut p) = pending_notif_title().lock() { *p = Some(ev.meeting_title.clone()); }
-                      // Try with action button; fall back to plain if type isn't registered.
-                      let result_with_action = handle.notification()
+                      let result = handle.notification()
                         .builder()
                         .title(&title_str)
                         .body(&body)
-                        .action_type_id("MEETING")
                         .show();
-                      log::info!("[notif] notification with action result: {:?}", result_with_action.is_ok());
-                      if result_with_action.is_err() {
-                        let result_plain = handle.notification()
-                          .builder()
-                          .title(&title_str)
-                          .body(&body)
-                          .show();
-                        log::info!("[notif] plain notification result: {:?}", result_plain.is_ok());
-                      }
+                      log::info!("[notif] notification result: {:?}", result.is_ok());
                       // Tell JS which meeting title was notified (onAction / focus handler).
                       handle.emit("calendar://meeting-starting", &ev.meeting_title).ok();
                     }
@@ -407,6 +551,7 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![
       ping,
+      really_quit,
       start_oauth_listener,
       start_system_capture,
       stop_system_capture,
@@ -416,6 +561,7 @@ pub fn run() {
       open_main_window,
       show_overlay,
       hide_overlay,
+      overlay_action,
       store_upcoming_events,
       #[cfg(target_os = "macos")]
       calendar_monitor::calendar_access_status,
@@ -441,14 +587,36 @@ pub fn run() {
         tauri::WindowEvent::CloseRequested { api, .. } => {
           api.prevent_close();
           window.hide().ok();
+          // Switch to accessory policy so the Dock icon disappears and
+          // Cmd+Q / Dock-right-click-Quit have no effect while hidden.
+          #[cfg(target_os = "macos")]
+          set_activation_policy(true);
         }
-        tauri::WindowEvent::Focused(true) => {
-          // User tapped a calendar notification → window gained focus.
-          // If there's a pending meeting title, tell JS to start recording.
-          if let Ok(mut p) = pending_notif_title().lock() {
-            if let Some(title) = p.take() {
-              log::info!("[notif] window focused with pending title {:?} → starting recording", title);
-              window.emit("calendar://notification-tapped", &title).ok();
+        tauri::WindowEvent::Focused(focused) => {
+          log::info!("[overlay] main window Focused({})", focused);
+          if *focused {
+            if let Some(ov) = window.app_handle().get_webview_window("overlay") {
+              log::info!("[overlay] main gained focus → parking overlay above screen");
+              overlay_move(&ov, false);
+            }
+            // User tapped a calendar notification → window gained focus.
+            if let Ok(mut p) = pending_notif_title().lock() {
+              if let Some(title) = p.take() {
+                log::info!("[notif] window focused with pending title {:?} → starting recording", title);
+                window.emit("calendar://notification-tapped", &title).ok();
+              }
+            }
+          } else {
+            // Main window lost focus — show overlay if a recording is active.
+            let recording = overlay_recording().lock().map(|r| *r).unwrap_or(false);
+            log::info!("[overlay] main lost focus → recording={}", recording);
+            if recording {
+              if let Some(ov) = window.app_handle().get_webview_window("overlay") {
+                log::info!("[overlay] showing overlay (user switched away)");
+                overlay_move(&ov, true);
+              } else {
+                log::warn!("[overlay] main lost focus but overlay window doesn't exist yet");
+              }
             }
           }
         }
@@ -458,10 +626,18 @@ pub fn run() {
     .build(tauri::generate_context!())
     .expect("error building tauri application")
     .run(|_app, event| {
-      // Prevent Cmd+Q / File→Quit from killing the process.
-      // The only true exit path is Tray → Quit (which calls app.exit(0)).
       if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        // Allow exit if the user confirmed via the tray Quit dialog.
+        if QUIT_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst) {
+          return;
+        }
+        // Otherwise hide to tray instead of quitting.
         api.prevent_exit();
+        if let Some(w) = _app.get_webview_window("main") {
+          w.hide().ok();
+        }
+        #[cfg(target_os = "macos")]
+        set_activation_policy(true);
       }
     });
 }

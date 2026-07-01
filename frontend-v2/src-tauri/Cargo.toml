@@ -34,7 +34,7 @@ cpal = "0.18"
 screencapturekit = { version = "7", features = ["macos_13_0"] }
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSDate", "NSString", "NSArray", "NSSet", "NSPredicate", "NSURL"] }
+objc2-foundation = { version = "0.3", features = ["NSDate", "NSString", "NSArray", "NSSet", "NSPredicate", "NSURL", "NSGeometry"] }
 objc2-event-kit = { version = "0.3", features = ["EKEventStore", "EKEvent", "EKCalendar", "EKObject"] }
 objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication"] }
 objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotificationCategory", "UNNotificationAction", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound"] }

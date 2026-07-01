@@ -16,6 +16,7 @@ class SaveTranscriptRequest(BaseModel):
     template_id: Optional[str] = "standard_meeting"
     session_id: Optional[str] = None  # NEW: For linking audio recording
     meeting_id: Optional[str] = None  # Preferred canonical meeting id
+    user_notes: Optional[str] = None  # Verbatim notes typed by the user during the meeting
 
 
 class SaveModelConfigRequest(BaseModel):

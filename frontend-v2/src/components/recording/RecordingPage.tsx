@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useRef } from 'react'
 import { useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
-import { ChevronLeft, ChevronRight, Square, Mic, AlertCircle, Pause, Play } from 'lucide-react'
+import { ChevronDown, Square, Mic, AlertCircle, Pause, Play, Sparkles } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { useRecording, type InsightCard } from '@/contexts/RecordingContext'
 import { isDesktop } from '@/lib/platform'
@@ -55,8 +55,9 @@ export function RecordingPage() {
   }, [transcript, transcriptCollapsed])
 
   async function handleStop() {
-    const mid = await stopRecording()
+    const mid = await stopRecording(scratchpad || undefined)
     if (mid) {
+      sessionStorage.setItem(`pnyx:justRecorded:${mid}`, '1')
       navigate({ to: '/meeting/$meetingId', params: { meetingId: mid } })
     } else {
       navigate({ to: '/' })
@@ -153,53 +154,82 @@ export function RecordingPage() {
           </div>
         )}
 
-        {/* Transcript */}
-        <div className="flex flex-col flex-1 min-h-0">
+        {/* Scratchpad — fills center when transcript is collapsed */}
+        {transcriptCollapsed && (
+          <div className="flex flex-col flex-1 min-h-0 px-6 pt-6 pb-4">
+            <p className="text-[11px] font-semibold tracking-widest uppercase mb-3 flex-none" style={{ color: 'rgba(255,255,255,0.2)' }}>
+              Meeting Notes
+            </p>
+            <textarea
+              value={scratchpad}
+              onChange={e => setScratchpad(e.target.value)}
+              placeholder={"Take notes during the meeting…\n\nWrite anything: key points, decisions, follow-ups."}
+              className="flex-1 w-full bg-transparent border-none outline-none resize-none text-[14px] leading-[1.75]"
+              style={{ color: 'rgba(255,255,255,0.78)', fontFamily: 'inherit', caretColor: '#7d6bff' }}
+            />
+          </div>
+        )}
+
+        {/* Transcript — expands into center when user opens it */}
+        <div className={cn('flex flex-col min-h-0', transcriptCollapsed ? 'flex-none border-t' : 'flex-1')} style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
           <button
             onClick={() => setTranscriptCollapsed(c => !c)}
-            className="flex items-center justify-between px-6 py-3 border-b bg-transparent border-none cursor-pointer w-full text-left"
+            className="flex items-center justify-between px-6 py-3 border-b bg-transparent border-none cursor-pointer w-full text-left group hover:bg-white/[0.02] transition-colors flex-none"
             style={{ borderColor: 'rgba(255,255,255,0.05)' }}
           >
-            <span className="text-[12px] font-medium tracking-widest uppercase" style={{ color: 'rgba(255,255,255,0.35)' }}>Live Transcript</span>
-            {transcriptCollapsed ? <ChevronRight size={14} style={{ color: 'rgba(255,255,255,0.4)' }} /> : <ChevronLeft size={14} style={{ color: 'rgba(255,255,255,0.4)' }} />}
+            <div className="flex items-center gap-2">
+              <div className="flex items-center justify-center rounded-md flex-shrink-0" style={{ width: 20, height: 20, background: transcriptCollapsed ? 'rgba(255,255,255,0.06)' : 'rgba(125,107,255,0.2)' }}>
+                <ChevronDown size={12} style={{ color: transcriptCollapsed ? 'rgba(255,255,255,0.5)' : '#9d8eff', transition: 'transform 0.18s', transform: transcriptCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)' }} />
+              </div>
+              <span className="text-[12px] font-semibold tracking-widest uppercase" style={{ color: transcriptCollapsed ? 'rgba(255,255,255,0.35)' : 'rgba(255,255,255,0.6)' }}>Live Transcript</span>
+              {transcript.filter(l => !l.partial).length > 0 && (
+                <span className="text-[11px] px-[7px] py-[2px] rounded-full font-medium" style={{ background: 'rgba(255,255,255,0.07)', color: 'rgba(255,255,255,0.35)' }}>
+                  {transcript.filter(l => !l.partial).length}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] opacity-0 group-hover:opacity-100 transition-opacity" style={{ color: 'rgba(255,255,255,0.25)' }}>
+              {transcriptCollapsed ? 'open' : 'close'}
+            </span>
           </button>
 
           {!transcriptCollapsed && (
-            <div className="flex-1 overflow-y-auto px-6 py-4 flex flex-col gap-[10px]">
-              {transcript.length === 0 ? (
-                <div className="flex flex-col items-center justify-center h-full gap-3 py-10">
-                  <Mic size={28} style={{ color: 'rgba(255,255,255,0.15)' }} />
-                  <p className="text-[13px]" style={{ color: 'rgba(255,255,255,0.3)' }}>
-                    {status === 'connecting' ? 'Connecting to microphone…' : 'Start speaking to see live transcript'}
-                  </p>
-                </div>
-              ) : (
-                transcript.map((line, i) => (
-                  <div key={i} className={cn('flex flex-col gap-[2px]', line.partial && 'opacity-40')}>
-                    {line.speaker && (
-                      <span className="text-[11px] font-medium uppercase tracking-wide" style={{ color: speakerColor(line.speaker) }}>
-                        {line.speaker}
-                      </span>
-                    )}
-                    <p className="text-[14px] leading-relaxed">{line.text}</p>
+            <>
+              <div className="flex-1 overflow-y-auto px-6 py-4 flex flex-col gap-[10px]">
+                {transcript.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center h-full gap-3 py-10">
+                    <Mic size={28} style={{ color: 'rgba(255,255,255,0.12)' }} />
+                    <p className="text-[13px]" style={{ color: 'rgba(255,255,255,0.25)' }}>
+                      {status === 'connecting' ? 'Connecting to microphone…' : 'Start speaking to see live transcript'}
+                    </p>
                   </div>
-                ))
-              )}
-              <div ref={transcriptEndRef} />
-            </div>
+                ) : (
+                  transcript.map((line, i) => (
+                    <div key={i} className={cn('flex flex-col gap-[2px]', line.partial && 'opacity-40')}>
+                      {line.speaker && (
+                        <span className="text-[11px] font-medium uppercase tracking-wide" style={{ color: speakerColor(line.speaker) }}>
+                          {line.speaker}
+                        </span>
+                      )}
+                      <p className="text-[14px] leading-relaxed m-0">{line.text}</p>
+                    </div>
+                  ))
+                )}
+                <div ref={transcriptEndRef} />
+              </div>
+              {/* Scratchpad at bottom when transcript is open */}
+              <div className="flex-none border-t px-6 py-3" style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
+                <textarea
+                  value={scratchpad}
+                  onChange={e => setScratchpad(e.target.value)}
+                  placeholder="Quick notes…"
+                  rows={3}
+                  className="w-full bg-transparent border-none outline-none resize-none text-[13.5px] leading-relaxed"
+                  style={{ color: 'rgba(255,255,255,0.65)', fontFamily: 'inherit', caretColor: '#7d6bff' }}
+                />
+              </div>
+            </>
           )}
-        </div>
-
-        {/* Scratchpad */}
-        <div className="border-t flex-none" style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
-          <textarea
-            value={scratchpad}
-            onChange={e => setScratchpad(e.target.value)}
-            placeholder="Scratchpad — jot down quick notes…"
-            rows={3}
-            className="w-full bg-transparent border-none outline-none resize-none text-[13.5px] leading-relaxed px-6 py-4"
-            style={{ color: 'rgba(255,255,255,0.7)', fontFamily: 'inherit' }}
-          />
         </div>
       </div>
 
@@ -217,51 +247,45 @@ export function RecordingPage() {
         }}
       >
         {insightsCollapsed ? (
-          /* Collapsed strip — click to open */
-          <div
+          /* Collapsed strip */
+          <button
             onClick={() => setInsightsCollapsed(false)}
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              paddingTop: 16,
-              gap: 10,
-              cursor: 'pointer',
-              height: '100%',
-            }}
+            style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', paddingTop: 14, gap: 10, cursor: 'pointer', height: '100%', background: 'transparent', border: 'none' }}
           >
-            <ChevronLeft size={14} color="rgba(255,255,255,0.35)" />
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: 24, height: 24, borderRadius: 6, background: 'rgba(125,107,255,0.15)' }}>
+              <Sparkles size={12} color="#9d8eff" />
+            </div>
             {insights.length > 0 && (
               <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 5px', borderRadius: 99, background: 'rgba(125,107,255,0.25)', color: '#9d8eff' }}>
                 {insights.length}
               </span>
             )}
-            <span style={{
-              fontSize: 10, fontWeight: 500, letterSpacing: '0.12em', textTransform: 'uppercase',
-              color: 'rgba(255,255,255,0.3)', writingMode: 'vertical-rl', transform: 'rotate(180deg)',
-            }}>
+            <span style={{ fontSize: 10, fontWeight: 500, letterSpacing: '0.12em', textTransform: 'uppercase', color: 'rgba(255,255,255,0.3)', writingMode: 'vertical-rl', transform: 'rotate(180deg)' }}>
               AI Insights
             </span>
-          </div>
+          </button>
         ) : (
           /* Expanded panel */
           <>
             {/* Header */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 16px', borderBottom: '1px solid rgba(255,255,255,0.05)', flexShrink: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 14px', borderBottom: '1px solid rgba(255,255,255,0.05)', flexShrink: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 11, fontWeight: 500, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'rgba(255,255,255,0.4)' }}>AI Insights</span>
+                <Sparkles size={13} color="#9d8eff" />
+                <span style={{ fontSize: 12, fontWeight: 600, color: 'rgba(255,255,255,0.7)' }}>AI Insights</span>
                 {insights.length > 0 && (
                   <span style={{ fontSize: 10, fontWeight: 600, padding: '2px 6px', borderRadius: 99, background: 'rgba(125,107,255,0.22)', color: '#9d8eff' }}>
                     {insights.length}
                   </span>
                 )}
               </div>
-              <div
+              <button
                 onClick={() => setInsightsCollapsed(true)}
-                style={{ cursor: 'pointer', padding: 4, borderRadius: 6, display: 'flex', alignItems: 'center' }}
+                style={{ cursor: 'pointer', padding: '4px 6px', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 4, background: 'transparent', border: 'none', color: 'rgba(255,255,255,0.3)' }}
+                title="Collapse"
               >
-                <ChevronRight size={14} color="rgba(255,255,255,0.4)" />
-              </div>
+                <span style={{ fontSize: 11 }}>Hide</span>
+                <ChevronDown size={13} style={{ transform: 'rotate(-90deg)' }} />
+              </button>
             </div>
 
             {/* Cards */}

@@ -2215,6 +2215,10 @@ async def save_transcript(
         # Save segments (batch)
         await db.save_meeting_transcripts_batch(meeting_id, data.transcripts)
 
+        # Persist user's verbatim notes (only if non-empty)
+        if data.user_notes and data.user_notes.strip():
+            await db.update_meeting_user_notes(meeting_id, data.user_notes.strip())
+
         # CRITICAL FIX: Ensure audio folder matches meeting_id
         # The recorder might have stored files under session_id. We must rename it to meeting_id
         # so that finalize_recording and diarization can find it.

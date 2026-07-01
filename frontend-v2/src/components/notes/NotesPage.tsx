@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { useParams, useNavigate } from '@tanstack/react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Copy, Share2, Sparkles, Trash2, RefreshCw, Pencil, Search, X } from 'lucide-react'
+import { Copy, Share2, Sparkles, Trash2, RefreshCw, Pencil, Search, X, ChevronDown } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { cn } from '@/lib/cn'
 import { api } from '@/lib/api'
@@ -11,7 +11,7 @@ import { NotesProgress } from './NotesProgress'
 interface TranscriptSegment { id?: string; text: string; timestamp: string; audio_start_time?: number }
 interface SummaryData { MeetingName?: string; markdown?: string; MeetingNotes?: Record<string, unknown>; _meta?: { meeting_type: string; subtype: string; confidence: number } }
 interface SummaryResponse { status?: string; data?: SummaryData; error?: string }
-interface MeetingDetail { id: string; title: string; created_at: string; transcripts: TranscriptSegment[] }
+interface MeetingDetail { id: string; title: string; created_at: string; transcripts: TranscriptSegment[]; user_notes?: string | null }
 
 const TABS = ['Notes', 'Transcript'] as const
 type Tab = typeof TABS[number]
@@ -48,6 +48,80 @@ const mdComponents = {
     return <code className="text-[13px] px-[5px] py-[2px] rounded font-mono" style={{ background: 'rgba(255,255,255,0.08)', color: '#c5b8ff' }}>{children}</code>
   },
   hr: () => <hr className="my-6" style={{ borderColor: 'rgba(255,255,255,0.07)' }} />,
+}
+
+// ── Section splitting for collapsible sections ────────────────────────────────
+
+interface Section { title: string; body: string; key: string }
+
+function splitSections(md: string): Section[] {
+  const lines = md.split('\n')
+  const sections: Section[] = []
+  let preamble = ''
+  let current: Section | null = null
+  for (const line of lines) {
+    if (line.startsWith('## ')) {
+      if (current) sections.push(current)
+      const title = line.slice(3).trim()
+      current = { title, body: '', key: title }
+    } else if (line.startsWith('# ')) {
+      // H1 is the meeting title shown in the page header — skip it
+    } else {
+      if (current) current.body += line + '\n'
+      else preamble += line + '\n'
+    }
+  }
+  if (current) sections.push(current)
+  const result = sections.filter(s => s.body.trim())
+  if (preamble.trim()) result.unshift({ title: '', body: preamble, key: '__preamble__' })
+  return result
+}
+
+function CollapsibleSection({ title, collapsed, onToggle, children }: {
+  title: string; collapsed: boolean; onToggle: () => void; children: React.ReactNode
+}) {
+  if (!title) return <div className="mb-5">{children}</div>
+  return (
+    <div className="mb-1">
+      <button
+        onClick={onToggle}
+        className="group flex items-center gap-3 w-full text-left py-3 rounded-lg transition-colors hover:bg-white/[0.04]"
+        style={{ border: 'none', background: 'transparent', cursor: 'pointer', marginLeft: -6, paddingLeft: 6, paddingRight: 6 }}
+      >
+        {/* Chevron icon in a small pill — clearly interactive */}
+        <div
+          className="flex items-center justify-center rounded-md flex-shrink-0 group-hover:bg-white/10 transition-colors"
+          style={{ width: 22, height: 22, background: collapsed ? 'rgba(125,107,255,0.18)' : 'rgba(255,255,255,0.07)' }}
+        >
+          <ChevronDown
+            size={14}
+            style={{
+              color: collapsed ? '#9d8eff' : 'rgba(255,255,255,0.55)',
+              transition: 'transform 0.2s',
+              transform: collapsed ? 'rotate(-90deg)' : 'rotate(0deg)',
+            }}
+          />
+        </div>
+        <h2
+          className="text-[16px] font-semibold m-0 flex-1"
+          style={{ color: collapsed ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.9)' }}
+        >
+          {title}
+        </h2>
+        {collapsed && (
+          <span className="text-[11px] font-medium opacity-0 group-hover:opacity-100 transition-opacity" style={{ color: 'rgba(255,255,255,0.3)' }}>
+            expand
+          </span>
+        )}
+      </button>
+      {!collapsed && (
+        <div className="pb-4" style={{ paddingLeft: 34 }}>
+          {children}
+        </div>
+      )}
+      <div style={{ height: 1, background: 'rgba(255,255,255,0.05)', marginBottom: 4 }} />
+    </div>
+  )
 }
 
 // ── Delete confirm popover ────────────────────────────────────────────────────
@@ -102,10 +176,19 @@ export function NotesPage() {
   const [titleEditing, setTitleEditing] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
 
+  const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set())
   const [displayedMarkdown, setDisplayedMarkdown] = useState<string>('')
   const animRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const justGenerated = useRef(false)
   const lastMarkdown = useRef<string>('')
+
+  // Detect "just stopped a recording" to show skeleton while transcript saves
+  const [likelyProcessing, setLikelyProcessing] = useState(() => {
+    const key = `pnyx:justRecorded:${meetingId}`
+    const val = sessionStorage.getItem(key)
+    if (val) { sessionStorage.removeItem(key); return true }
+    return false
+  })
 
   const generateMutation = useMutation({
     mutationFn: () => api.post<{ status: string }>('/generate-detailed-notes', { meeting_id: meetingId, template_id: 'auto', model: 'gemini' }),
@@ -149,6 +232,7 @@ export function NotesPage() {
   const { data: meeting, isLoading } = useQuery({
     queryKey: ['meeting', meetingId],
     queryFn: () => api.get<MeetingDetail>(`/get-meeting/${meetingId}`),
+    refetchInterval: likelyProcessing ? 2000 : false,
   })
 
   const { data: summaryResp, isLoading: summaryLoading } = useQuery({
@@ -168,6 +252,11 @@ export function NotesPage() {
   const hasNotes = notesStatus === 'completed' && !!markdown
   const hasTranscript = (meeting?.transcripts?.length ?? 0) > 0
   const showProgress = !hasNotes && notesStatus !== 'failed' && (hasTranscript || (notesStatus && notesStatus !== 'unknown'))
+
+  // Once transcript lands, stop the aggressive poll
+  useEffect(() => {
+    if (likelyProcessing && hasTranscript) setLikelyProcessing(false)
+  }, [likelyProcessing, hasTranscript])
 
   useEffect(() => {
     if (!markdown || markdown === lastMarkdown.current) return
@@ -374,12 +463,41 @@ export function NotesPage() {
                       spellCheck={false}
                     />
                   ) : (
-                    <div className="prose-dark">
-                      <ReactMarkdown components={mdComponents}>{preprocess(displayedMarkdown || markdown!)}</ReactMarkdown>
+                    <div className="prose-dark flex flex-col gap-1">
+                      {splitSections(preprocess(displayedMarkdown || markdown!)).map(section => (
+                        <CollapsibleSection
+                          key={section.key}
+                          title={section.title}
+                          collapsed={collapsedSections.has(section.key)}
+                          onToggle={() => setCollapsedSections(prev => {
+                            const next = new Set(prev)
+                            if (next.has(section.key)) next.delete(section.key)
+                            else next.add(section.key)
+                            return next
+                          })}
+                        >
+                          <ReactMarkdown components={mdComponents}>{section.body}</ReactMarkdown>
+                        </CollapsibleSection>
+                      ))}
                     </div>
                   )
                 ) : showProgress ? (
                   <NotesProgress meetingId={meetingId} onDone={handleProgressDone} />
+                ) : likelyProcessing ? (
+                  <div className="mt-10 flex flex-col gap-3 animate-pulse">
+                    <div className="h-4 rounded-md" style={{ width: '58%', background: 'rgba(255,255,255,0.07)' }} />
+                    <div className="h-3 rounded-md" style={{ width: '82%', background: 'rgba(255,255,255,0.04)' }} />
+                    <div className="h-3 rounded-md" style={{ width: '73%', background: 'rgba(255,255,255,0.04)' }} />
+                    <div className="h-3 rounded-md mt-2" style={{ width: '88%', background: 'rgba(255,255,255,0.04)' }} />
+                    <div className="h-3 rounded-md" style={{ width: '65%', background: 'rgba(255,255,255,0.04)' }} />
+                    <div className="h-3 rounded-md" style={{ width: '77%', background: 'rgba(255,255,255,0.04)' }} />
+                    <div className="mt-4 flex items-center gap-2">
+                      <div className="w-[7px] h-[7px] rounded-full animate-bounce" style={{ background: '#7d6bff', animationDelay: '0s', animationDuration: '0.85s' }} />
+                      <div className="w-[7px] h-[7px] rounded-full animate-bounce" style={{ background: '#7d6bff', animationDelay: '0.18s', animationDuration: '0.85s' }} />
+                      <div className="w-[7px] h-[7px] rounded-full animate-bounce" style={{ background: '#7d6bff', animationDelay: '0.36s', animationDuration: '0.85s' }} />
+                      <span className="text-[13px] ml-1" style={{ color: 'rgba(255,255,255,0.3)' }}>Saving transcript…</span>
+                    </div>
+                  </div>
                 ) : (
                   <div className="flex flex-col items-start gap-5 mt-2">
                     <p className="text-[15px] leading-relaxed m-0" style={{ color: 'rgba(255,255,255,0.4)' }}>
@@ -399,10 +517,49 @@ export function NotesPage() {
               </div>
             )}
 
+            {/* Your Notes — verbatim, always shown if non-empty */}
+            {activeTab === 'Notes' && meeting?.user_notes?.trim() && (
+              <div className="mt-10">
+                <div className="flex items-center gap-3 mb-4">
+                  <div className="flex-1 h-px" style={{ background: 'rgba(255,255,255,0.07)' }} />
+                  <span className="text-[11px] font-semibold tracking-widest uppercase flex-shrink-0" style={{ color: 'rgba(255,255,255,0.25)' }}>
+                    Your Notes
+                  </span>
+                  <div className="flex-1 h-px" style={{ background: 'rgba(255,255,255,0.07)' }} />
+                </div>
+                <pre
+                  className="text-[13.5px] leading-[1.8] m-0 whitespace-pre-wrap break-words"
+                  style={{
+                    fontFamily: 'inherit',
+                    color: 'rgba(255,255,255,0.6)',
+                    background: 'rgba(255,255,255,0.03)',
+                    borderRadius: 12,
+                    padding: '14px 18px',
+                    border: '1px solid rgba(255,255,255,0.06)',
+                  }}
+                >
+                  {meeting.user_notes.trim()}
+                </pre>
+              </div>
+            )}
+
             {/* Transcript tab */}
             {activeTab === 'Transcript' && (
               <div className="mt-6">
-                {!hasTranscript ? (
+                {!hasTranscript && likelyProcessing ? (
+                  <div className="flex flex-col animate-pulse">
+                    <div className="flex items-center gap-2 mb-5">
+                      <div className="w-2 h-2 rounded-full animate-pulse" style={{ background: '#7d6bff' }} />
+                      <span className="text-[13px]" style={{ color: 'rgba(255,255,255,0.35)' }}>Saving transcript…</span>
+                    </div>
+                    {[72, 91, 58, 84, 67, 79].map((w, i) => (
+                      <div key={i} className="flex gap-5 py-[14px] border-b" style={{ borderColor: 'rgba(255,255,255,0.04)' }}>
+                        <div className="h-3 rounded flex-none" style={{ width: 48, background: 'rgba(255,255,255,0.06)' }} />
+                        <div className="h-3 rounded" style={{ width: `${w}%`, background: 'rgba(255,255,255,0.05)' }} />
+                      </div>
+                    ))}
+                  </div>
+                ) : !hasTranscript ? (
                   <p className="text-[14px]" style={{ color: 'rgba(255,255,255,0.35)' }}>No transcript recorded.</p>
                 ) : (() => {
                   const q = transcriptSearch.trim().toLowerCase()

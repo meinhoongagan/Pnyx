@@ -1071,7 +1071,7 @@ class DatabaseManager:
             async with self._get_connection() as conn:
                 meeting = await conn.fetchrow(
                     """
-                    SELECT id, title, created_at, updated_at, owner_id, workspace_id
+                    SELECT id, title, created_at, updated_at, owner_id, workspace_id, user_notes
                     FROM meetings
                     WHERE id = $1
                     """,
@@ -1132,6 +1132,7 @@ class DatabaseManager:
                     else None,
                     "owner_id": meeting["owner_id"],
                     "workspace_id": meeting["workspace_id"],
+                    "user_notes": meeting["user_notes"],
                     "transcripts": transcripts,
                 }
         except Exception as e:
@@ -1158,6 +1159,15 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting full transcript: {str(e)}")
             return None
+
+    async def update_meeting_user_notes(self, meeting_id: str, user_notes: str):
+        """Persist verbatim notes the user typed during the meeting."""
+        async with self._get_connection() as conn:
+            await conn.execute(
+                "UPDATE meetings SET user_notes = $1 WHERE id = $2",
+                user_notes,
+                meeting_id,
+            )
 
     async def update_meeting_title(self, meeting_id: str, new_title: str):
         """Update a meeting's title"""

@@ -357,8 +357,10 @@ export class AudioStreamClient {
         url += (url.includes('?') ? '&' : '?') + `meeting_id=${encodeURIComponent(this.meetingId)}`;
       }
         
-      const protocols = this.authToken ? ['auth', this.authToken] : undefined;
-      const ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
+      // Open WebSocket without subprotocols. WKWebView (Tauri/macOS) silently
+      // drops sends when a JWT is passed as a subprotocol, even though the
+      // handshake succeeds. The backend supports first-message auth as a fallback.
+      const ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
       this.websocket = ws;
 
@@ -377,10 +379,16 @@ export class AudioStreamClient {
         }
         clearTimeout(timeout);
         console.log('[AudioStream] WebSocket connected');
-        
+
+        // Send auth as the first message (backend fallback path).
+        // Must be sent before the heartbeat pings so the server reads it first.
+        if (this.authToken) {
+          ws.send(JSON.stringify({ type: 'authenticate', token: this.authToken }));
+        }
+
         // Start heartbeat
         this.startHeartbeat();
-        
+
         resolve();
       };
 

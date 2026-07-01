@@ -1,6 +1,6 @@
 use tauri::{
     image::Image,
-    menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, Wry,
 };
@@ -21,57 +21,32 @@ fn make_image(rgba: &[u8]) -> Image<'_> {
 pub struct TrayMeeting {
     pub id: String,
     pub title: String,
-    /// Pre-formatted time label, e.g. "2:00 PM" or "Jun 18, 2:00 PM".
+    /// Pre-formatted time label, e.g. "2:00 PM" or "● 10:30 AM" for ongoing.
     pub time_label: String,
-    pub is_tomorrow: bool,
 }
 
-/// Build the tray right-click menu from a list of upcoming meetings.
+/// Build the tray right-click menu from today's meetings.
 ///
 /// Structure:
-///   -- TODAY --
-///   [time · Meeting 1]
-///   [time · Meeting 2]
-///   Tomorrow ▶
-///     [time · Meeting 1]
-///     [time · Meeting 2]
-///   ─────────────────────────
+///   [● 10:00 AM  Team Standup]   ← ongoing
+///   [  11:30 AM  Product Review]
+///   ─────────────────────────────
 ///   Open Pnyx
-///   ─────────────────────────
+///   ─────────────────────────────
 ///   Quit
 fn build_tray_menu(app: &AppHandle<Wry>, meetings: &[TrayMeeting]) -> tauri::Result<Menu<Wry>> {
     let mut items: Vec<Box<dyn IsMenuItem<Wry>>> = Vec::new();
 
-    let today_meetings: Vec<&TrayMeeting> = meetings.iter().filter(|m| !m.is_tomorrow).collect();
-    let tomorrow_meetings: Vec<&TrayMeeting> = meetings.iter().filter(|m| m.is_tomorrow).collect();
-
-    // Today section
-    let header_today = MenuItem::with_id(app, "header-today", "-- TODAY --", false, None::<&str>)?;
-    items.push(Box::new(header_today));
-    if today_meetings.is_empty() {
-        let placeholder = MenuItem::with_id(app, "no-today", "No meetings today", false, None::<&str>)?;
+    if meetings.is_empty() {
+        let placeholder = MenuItem::with_id(app, "no-meetings", "No meetings today", false, None::<&str>)?;
         items.push(Box::new(placeholder));
     } else {
-        for m in today_meetings {
-            let label = format!("{} · {}", m.time_label, m.title);
+        for m in meetings {
+            let label = format!("{}  {}", m.time_label, m.title);
             let id = format!("meeting:{}", m.id);
             let item = MenuItem::with_id(app, id, label, true, None::<&str>)?;
             items.push(Box::new(item));
         }
-    }
-
-    // Tomorrow section — hidden behind a submenu so names don't clutter the menu bar view
-    if !tomorrow_meetings.is_empty() {
-        let mut t_items: Vec<Box<dyn IsMenuItem<Wry>>> = Vec::new();
-        for m in tomorrow_meetings {
-            let label = format!("{} · {}", m.time_label, m.title);
-            let id = format!("meeting:{}", m.id);
-            let item = MenuItem::with_id(app, id, label, true, None::<&str>)?;
-            t_items.push(Box::new(item));
-        }
-        let t_refs: Vec<&dyn IsMenuItem<Wry>> = t_items.iter().map(|b| b.as_ref()).collect();
-        let tomorrow_sub = Submenu::with_id_and_items(app, "tomorrow-sub", "Tomorrow", true, &t_refs)?;
-        items.push(Box::new(tomorrow_sub));
     }
 
     let sep1 = PredefinedMenuItem::separator(app)?;
@@ -107,7 +82,9 @@ pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
                 // Pass the calendar event ID to the frontend; it looks up full data
                 // from its in-memory cache built by updateTrayMeetings().
                 app.emit("tray://open-meeting", meeting_id.to_string()).ok();
-                // Also bring the window to front.
+                // Restore regular policy (Dock icon) and bring the window to front.
+                #[cfg(target_os = "macos")]
+                super::set_activation_policy(false);
                 if let Some(w) = app.get_webview_window("main") {
                     w.show().ok();
                     w.set_focus().ok();
@@ -115,6 +92,9 @@ pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
             } else {
                 match id {
                     "open-app" => {
+                        // Restore regular policy (Dock icon) before showing window.
+                        #[cfg(target_os = "macos")]
+                        super::set_activation_policy(false);
                         if let Some(w) = app.get_webview_window("main") {
                             w.show().ok();
                             w.set_focus().ok();
@@ -124,7 +104,17 @@ pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
                         // of staying on whichever route it was last on.
                         app.emit("tray://open-app", ()).ok();
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        // Emit event so the frontend can show a confirmation dialog.
+                        app.emit("tray://quit-requested", ()).ok();
+                        // Restore regular policy and show window so the dialog is visible.
+                        #[cfg(target_os = "macos")]
+                        super::set_activation_policy(false);
+                        if let Some(w) = app.get_webview_window("main") {
+                            w.show().ok();
+                            w.set_focus().ok();
+                        }
+                    }
                     _ => {}
                 }
             }
