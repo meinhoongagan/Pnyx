@@ -1069,12 +1069,14 @@ class DatabaseManager:
         """Get a meeting by ID. Transcripts are loaded from the authoritative bucket version."""
         try:
             async with self._get_connection() as conn:
+                # user_notes added in migration 031; gracefully omit if column absent
+                cols = await conn.fetch(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name='meetings' AND column_name='user_notes'"
+                )
+                has_user_notes_col = bool(cols)
+                select_cols = "id, title, created_at, updated_at, owner_id, workspace_id" + (", user_notes" if has_user_notes_col else "")
                 meeting = await conn.fetchrow(
-                    """
-                    SELECT id, title, created_at, updated_at, owner_id, workspace_id, user_notes
-                    FROM meetings
-                    WHERE id = $1
-                    """,
+                    f"SELECT {select_cols} FROM meetings WHERE id = $1",
                     meeting_id,
                 )
 
@@ -1132,7 +1134,7 @@ class DatabaseManager:
                     else None,
                     "owner_id": meeting["owner_id"],
                     "workspace_id": meeting["workspace_id"],
-                    "user_notes": meeting["user_notes"],
+                    "user_notes": meeting["user_notes"] if has_user_notes_col else None,
                     "transcripts": transcripts,
                 }
         except Exception as e:
