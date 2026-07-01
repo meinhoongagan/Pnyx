@@ -33,6 +33,12 @@
       "desktop": {
         "schemes": ["pnyx"]
       }
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM2QkM4OEUxNzAxMUYyNzMKUldSejhoRnc0WWk4TnFjV2JmeCtBRUpocUJUT1BBRHExVGpycXJoVGR4eUhta1d1MVo5QVJ6K1kK",
+      "endpoints": [
+        "https://raw.githubusercontent.com/pnyx-app/pnyx-releases/main/latest.json"
+      ]
     }
   },
   "bundle": {

@@ -209,6 +209,27 @@ fn register_notification_category() {
   }
 }
 
+/// Request macOS notification permission at startup so Pnyx appears in
+/// System Settings → Notifications even before the first calendar notification fires.
+#[cfg(target_os = "macos")]
+fn request_notification_permission() {
+  use block2::RcBlock;
+  use objc2::runtime::Bool;
+  use objc2_foundation::NSError;
+  use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+
+  unsafe {
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    let options = UNAuthorizationOptions::Alert
+      | UNAuthorizationOptions::Sound
+      | UNAuthorizationOptions::Badge;
+    let block = RcBlock::new(move |_granted: Bool, _error: *mut NSError| {
+      log::info!("[notif] notification permission response received");
+    });
+    center.requestAuthorizationWithOptions_completionHandler(options, &block);
+  }
+}
+
 /// Called from JS every time _cachedEvents is updated (after syncCalendarEvents).
 /// Stores Google Calendar events so the Rust notification thread can read them.
 #[tauri::command]
@@ -440,6 +461,7 @@ fn overlay_action(app: tauri::AppHandle, action_type: String) -> Result<(), Stri
 pub fn run() {
   tauri::Builder::default()
     .plugin(tauri_plugin_notification::init())
+    .plugin(tauri_plugin_updater::Builder::new().build())
     .plugin(tauri_plugin_deep_link::init())
     .plugin(tauri_plugin_shell::init())
     .setup(|app| {
@@ -471,6 +493,31 @@ pub fn run() {
       // Must happen before any notification fires. Persists in the OS across launches.
       #[cfg(target_os = "macos")]
       register_notification_category();
+
+      // Request notification permission up-front so Pnyx appears in System Settings →
+      // Notifications on first launch, even if no calendar notification has fired yet.
+      #[cfg(target_os = "macos")]
+      request_notification_permission();
+
+      // Check for app updates in the background. Emits "update-available" to the
+      // frontend with the new version string if an update is found.
+      {
+        use tauri_plugin_updater::UpdaterExt;
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+          match handle.updater() {
+            Ok(updater) => match updater.check().await {
+              Ok(Some(update)) => {
+                log::info!("[updater] update available: {}", update.version);
+                handle.emit("update-available", update.version.clone()).ok();
+              }
+              Ok(None) => log::info!("[updater] app is up to date"),
+              Err(e) => log::warn!("[updater] check failed: {}", e),
+            },
+            Err(e) => log::warn!("[updater] updater unavailable: {}", e),
+          }
+        });
+      }
 
       // Request Screen Recording permission on the main thread (required by macOS).
       // This shows the one-time system dialog; subsequent launches are silent no-ops.

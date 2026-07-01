@@ -38,6 +38,7 @@ function AppShellInner() {
   const authed = isAuthenticated()
   const [detectedMeeting, setDetectedMeeting] = useState<DetectedMeeting | null>(null)
   const [showQuitConfirm, setShowQuitConfirm] = useState(false)
+  const [updateVersion, setUpdateVersion] = useState<string | null>(null)
   const { startRecording, status } = useRecording()
 
   // Listen for tray "Quit" — show confirmation before actually exiting
@@ -46,6 +47,17 @@ function AppShellInner() {
     let unlisten: (() => void) | undefined
     import('@tauri-apps/api/event').then(({ listen }) => {
       listen('tray://quit-requested', () => setShowQuitConfirm(true))
+        .then(fn => { unlisten = fn })
+    })
+    return () => { unlisten?.() }
+  }, [])
+
+  // Listen for update-available from the Rust updater check
+  useEffect(() => {
+    if (!isDesktop()) return
+    let unlisten: (() => void) | undefined
+    import('@tauri-apps/api/event').then(({ listen }) => {
+      listen<string>('update-available', (e) => setUpdateVersion(e.payload))
         .then(fn => { unlisten = fn })
     })
     return () => { unlisten?.() }
@@ -95,6 +107,36 @@ function AppShellInner() {
             navigate({ to: '/recording' })
           }}
         />
+      )}
+      {updateVersion && (
+        <div
+          className="flex items-center justify-between px-4 py-2 text-[13px]"
+          style={{ background: '#2a1f6e', borderBottom: '1px solid rgba(99,82,237,0.3)', color: '#e8e4ff' }}
+        >
+          <span>Pnyx {updateVersion} is available</span>
+          <div className="flex items-center gap-3">
+            <a
+              href="https://github.com/pnyx-app/pnyx-releases/releases/latest"
+              target="_blank"
+              rel="noreferrer"
+              onClick={async () => {
+                const { open } = await import('@tauri-apps/plugin-shell')
+                open('https://github.com/pnyx-app/pnyx-releases/releases/latest')
+              }}
+              className="font-semibold cursor-pointer"
+              style={{ color: '#a78bfa', textDecoration: 'none' }}
+            >
+              Download
+            </a>
+            <button
+              onClick={() => setUpdateVersion(null)}
+              className="border-none bg-transparent cursor-pointer text-[16px] leading-none"
+              style={{ color: 'rgba(255,255,255,0.35)', padding: 0 }}
+            >
+              ×
+            </button>
+          </div>
+        </div>
       )}
       <RecordingBanner />
       <div className="flex flex-1 min-h-0 overflow-hidden">
