@@ -16,11 +16,15 @@ import { LanguageSelection } from '@/components/LanguageSelection';
 // import { PermissionWarning } from '@/components/PermissionWarning';
 import { PreferenceSettings } from '@/components/PreferenceSettings';
 import { useNavigation } from '@/hooks/useNavigation';
+import { useGuardrailAlerts } from '@/hooks/useGuardrailAlerts';
+import { useMeetingContextInputs } from '@/hooks/useMeetingContextInputs';
+import { useAIHostState } from '@/hooks/useAIHostState';
 import { useRouter, useSearchParams } from 'next/navigation';
 import type { CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
+import { initDesktopBridge, cleanupDesktopBridge } from '@/lib/desktopBridge';
 import { Button } from '@/components/ui/button';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -58,128 +62,22 @@ import {
   appendStreamingTranscript 
 } from '@/lib/recordingSessionStore';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import type {
+  ModelConfig,
+  SummaryStatus,
+  OllamaModel,
+  StreamingHealthPayload,
+  AIGuardrailAlert,
+  AIHostSuggestion,
+  AIHostIntervention,
+  ManualMeetingContext,
+  AIHostStyleItem,
+  AIHostStylesPayload,
+  BehaviorCategory,
+  BehaviorSpecPayload,
+} from './_home/types';
 
 
-
-interface ModelConfig {
-  provider: 'ollama' | 'groq' | 'claude' | 'openrouter' | 'gemini' | 'openai';
-  model: string;
-  whisperModel: string;
-}
-
-type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
-
-interface OllamaModel {
-  name: string;
-  id: string;
-  size: string;
-  modified: string;
-}
-
-interface StreamingHealthPayload {
-  session_id: string;
-  active_connections: number;
-  runtime?: {
-    reconnect_storm_detected?: boolean;
-    recent_resume_events_count?: number;
-    dropped_audio_chunks?: number;
-    queue_depth?: number;
-    max_audio_queue_depth?: number;
-    backpressure_close_triggered?: boolean;
-    last_warning?: string | null;
-    alert_counts?: Record<string, number>;
-    alert_history?: Array<{
-      type: string;
-      severity: string;
-      message: string;
-      timestamp: string;
-    }>;
-  };
-  manager_stats?: {
-    stable_segments?: number;
-    volatile_segments?: number;
-    semantic_drift_events?: number;
-    correction_events?: number;
-    alignment_merges?: number;
-    alignment_fallbacks?: number;
-  };
-}
-
-interface AIGuardrailAlert {
-  id: string;
-  reason: 'agenda_deviation' | 'no_decision' | 'unresolved_question' | 'missing_context_or_repeat';
-  insight: string;
-  confidence: number;
-  timestamp: string;
-  updated_at?: string;
-}
-
-interface AIHostSuggestion {
-  id: string;
-  event_type: string;
-  title: string;
-  content: string;
-  confidence: number;
-  timestamp: string;
-  status?: string;
-  source_excerpt?: string;
-  metadata?: Record<string, unknown>;
-}
-
-interface AIHostIntervention {
-  id: string;
-  event_type: string;
-  headline: string;
-  body: string;
-  priority: 'low' | 'medium' | 'high';
-  confidence: number;
-  timestamp: string;
-  linked_suggestion_id?: string;
-}
-
-interface ManualMeetingContext {
-  calendar_event_id?: string;
-  goal: string;
-  agenda_text: string;
-  participants: string[];
-}
-
-interface AIHostStyleItem {
-  id: string;
-  name: string;
-  source: 'system' | 'user';
-  read_only: boolean;
-  is_default: boolean;
-  is_active: boolean;
-  skill_markdown: string;
-}
-
-interface AIHostStylesPayload {
-  styles: AIHostStyleItem[];
-  default_style_id: string;
-}
-
-interface BehaviorCategory {
-  id: string;
-  icon: string;
-  label: string;
-  display_hint: string;
-  confidence_threshold: number;
-}
-
-interface BehaviorSpecPayload {
-  name: string;
-  summary_visibility: string;
-  suppressed_categories: string[];
-  output_categories: Array<{
-    id: string;
-    icon: string;
-    label: string;
-    description: string;
-    display_hint: string;
-    priority_default: string;
-  }>;
-}
 
 const CORE_EVENT_TYPES = new Set(['decision_candidate', 'open_discussion']);
 
@@ -292,21 +190,27 @@ function HomeContent() {
   const [showUnsavedPanel, setShowUnsavedPanel] = useState(false);
   const recoveryCheckDoneRef = useRef(false);
   const [streamingHealth, setStreamingHealth] = useState<StreamingHealthPayload | null>(null);
-  const [activeGuardrailAlert, setActiveGuardrailAlert] = useState<AIGuardrailAlert | null>(null);
-  const [guardrailAlertHistory, setGuardrailAlertHistory] = useState<AIGuardrailAlert[]>([]);
-  const [showGuardrailHistory, setShowGuardrailHistory] = useState(false);
-  const [activeHostIntervention, setActiveHostIntervention] = useState<AIHostIntervention | null>(null);
-  const [hostSuggestionQueue, setHostSuggestionQueue] = useState<AIHostSuggestion[]>([]);
-  const [hostStateDelta, setHostStateDelta] = useState<Record<string, unknown> | null>(null);
-  const [pinnedHostSuggestions, setPinnedHostSuggestions] = useState<AIHostSuggestion[]>([]);
-  const [pastInsights, setPastInsights] = useState<{type: 'discussion' | 'action' | 'decision'; id?: string; text: string; title?: string; eventType?: string; timestamp: number}[]>([]);
+  const {
+    activeGuardrailAlert, setActiveGuardrailAlert,
+    guardrailAlertHistory, setGuardrailAlertHistory,
+    showGuardrailHistory, setShowGuardrailHistory,
+  } = useGuardrailAlerts();
+  const {
+    activeHostIntervention, setActiveHostIntervention,
+    hostSuggestionQueue, setHostSuggestionQueue,
+    hostStateDelta, setHostStateDelta,
+    pinnedHostSuggestions, setPinnedHostSuggestions,
+    pastInsights, setPastInsights,
+  } = useAIHostState();
   const insightTimestampsRef = useRef<Map<string, number>>(new Map());
   const [isTranscriptPanelCollapsed, setIsTranscriptPanelCollapsed] = useState(false);
   const hostClientRef = useRef<AudioStreamClient | null>(null);
-  const [meetingGoalInput, setMeetingGoalInput] = useState('');
-  const [meetingAgendaInput, setMeetingAgendaInput] = useState('');
-  const [meetingParticipantsInput, setMeetingParticipantsInput] = useState('');
-  const [contextAppliedStatus, setContextAppliedStatus] = useState<'idle' | 'applying' | 'applied' | 'failed'>('idle');
+  const {
+    meetingGoalInput, setMeetingGoalInput,
+    meetingAgendaInput, setMeetingAgendaInput,
+    meetingParticipantsInput, setMeetingParticipantsInput,
+    contextAppliedStatus, setContextAppliedStatus,
+  } = useMeetingContextInputs();
   const [contextApplySignal, setContextApplySignal] = useState(0);
   const [hostStyles, setHostStyles] = useState<AIHostStyleItem[]>([]);
   const [defaultHostStyleId, setDefaultHostStyleId] = useState<string>('system:facilitator');
@@ -389,6 +293,14 @@ function HomeContent() {
     checkRecoveries();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // intentionally empty — run once on mount only
+
+  // Desktop tray bridge: forward tray events and poll calendar events
+  useEffect(() => {
+    void initDesktopBridge();
+    return () => {
+      cleanupDesktopBridge();
+    };
+  }, []);
 
   useEffect(() => {
     const loadHostStyles = async () => {
@@ -1914,6 +1826,9 @@ function HomeContent() {
 
     if (success) {
       await handleWebAudioRecordingStop();
+    } else {
+      // Abnormal stop (error/crash) — clear session so next Start is truly fresh.
+      setCurrentSessionId(null);
     }
   };
 
@@ -2142,6 +2057,18 @@ function HomeContent() {
     await syncMeetingTitleToBackend(event.meeting_title);
     toast.success(`Connected to ${event.meeting_title}`);
   }, [currentMeeting?.id, syncMeetingTitleToBackend]);
+
+  // Desktop tray: when user clicks a meeting in the tray menu, pre-select it
+  // and bring the window to front (Rust already focuses the window; this wires
+  // the calendar context so the user can immediately start recording).
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const { meeting } = (e as CustomEvent<{ meeting: CalendarEvent | null; eventId: string }>).detail;
+      if (meeting) void handleCalendarMeetingSelect(meeting);
+    };
+    window.addEventListener('pnyx:tray-open-meeting', handler);
+    return () => window.removeEventListener('pnyx:tray-open-meeting', handler);
+  }, [handleCalendarMeetingSelect]);
 
   const handleClearCalendarMeeting = useCallback(() => {
     if (selectedCalendarEvent) {

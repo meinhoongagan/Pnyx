@@ -272,8 +272,19 @@ class RecallManager:
     def verify_signature(self, raw_body: bytes, signature: str, headers: Dict[str, str] = None) -> bool:
         """Verify Recall.ai webhook HMAC-SHA256 signature."""
         if not self.webhook_secret:
-            logger.warning("[RecallManager] No RECALL_WEBHOOK_SECRET configured, skipping verification")
-            return True
+            # Fail closed in production: an unset secret must NOT accept arbitrary
+            # webhooks, since payloads carry transcript text that flows into LLM
+            # prompts (forged-transcript injection vector). Only development is
+            # allowed to skip verification for local testing.
+            is_dev = (
+                os.getenv("ENVIRONMENT") == "development"
+                or os.getenv("NODE_ENV") == "development"
+            )
+            if is_dev:
+                logger.warning("[RecallManager] No RECALL_WEBHOOK_SECRET configured, skipping verification (development only)")
+                return True
+            logger.error("[RecallManager] RECALL_WEBHOOK_SECRET is not set in production; rejecting webhook")
+            return False
 
         headers = headers or {}
         headers_lower = {k.lower(): str(v) for k, v in headers.items()}

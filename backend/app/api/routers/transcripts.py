@@ -8,6 +8,7 @@ import os
 import asyncio
 import tempfile
 import re
+import time
 from pathlib import Path
 
 try:
@@ -33,6 +34,7 @@ try:
     from ...services.storage import StorageService
     from ...services.calendar.google_oauth import GoogleCalendarOAuthService
     from ...services.calendar.reminder_email import CalendarReminderEmailService
+    from ...services.notes.pipeline import generate_notes_from_facts
 except (ImportError, ValueError):
     from api.deps import get_current_user
     from schemas.user import User
@@ -56,6 +58,7 @@ except (ImportError, ValueError):
     from services.storage import StorageService
     from services.calendar.google_oauth import GoogleCalendarOAuthService
     from services.calendar.reminder_email import CalendarReminderEmailService
+    from services.notes.pipeline import generate_notes_from_facts
 
 try:
     from ...model_config import GEMINI_DEFAULT_MODEL
@@ -90,35 +93,48 @@ DECISION_CUE_RE = re.compile(
 def get_template_prompt(template_id: str) -> str:
     global_rules = """
 Global rules (apply to every template):
-1) Output valid JSON only. No markdown, no prose outside JSON.
+1) Output valid JSON only. No markdown fences, no prose outside JSON braces.
 2) MeetingName must be specific and human-friendly from content. Never use generic names like "Live Meeting", "Untitled Meeting", "General Discussion", or "Team Sync" unless no context exists.
 3) Do not repeat the same point across SessionSummary, KeyItemsDecisions, ImmediateActionItems, NextSteps, and MeetingNotes.
-4) Every explicit decision or final agreement made during the meeting must be captured in KeyItemsDecisions. Do not omit a decision if it is present in the transcript or audio.
-5) Action items must be unique, owner-first, concrete, and include deadline when available.
-6) MeetingNotes sections should include discussion detail (context, rationale, risks, open questions) that supports major decisions, not copy top-level bullets verbatim.
-7) If a decision has supporting rationale, tradeoff, owner, or timing, include those details in KeyItemsDecisions.
-8) If data is missing, return empty blocks [] instead of invented text.
-9) Keep output concise and factual.
-10) Write all output in English only. Translate Hindi or any other language into English in MeetingName, SessionSummary, KeyItemsDecisions, ImmediateActionItems, NextSteps, CriticalDeadlines, and MeetingNotes.
+4) Every explicit decision or final agreement made during the meeting must be captured in KeyItemsDecisions with its rationale. Do not omit a decision if it is present in the transcript.
+5) Action items must be owner-first, concrete, and include deadline when available.
+6) MeetingNotes sections must contain substantive discussion detail — context, rationale, tradeoffs, open questions. Never copy top-level bullets verbatim.
+7) NEVER output bracket placeholders in the final JSON. Resolve every [Owner] to a real name or "Unassigned". Resolve every [Date]/[deadline] to a real date or "no deadline stated". Resolve every [Role] to a real role or omit it.
+8) People.blocks must never be empty. List every speaker and named person. If names are unclear, write "Speaker 1", "Speaker 2" etc.
+9) Keep output concise and factual. Do not invent facts not present in the transcript.
+10) Write all output in English only. Translate Hindi/Hinglish content to natural English throughout.
 """
 
     templates = {
-        "standard_meeting": f"""Generate professional meeting notes as valid JSON:
+        "standard_meeting": f"""You are an expert meeting analyst. Generate professional meeting notes as valid JSON.
+
+Return ONLY this JSON structure with real content — never bracket placeholders:
 {{
-  "MeetingName": "Specific meeting title from content",
-  "People": {{"title": "Participants", "blocks": [{{"content": "Name - Role"}}]}},
-  "SessionSummary": {{"title": "Executive Summary", "blocks": [{{"content": "2-4 concise paragraphs"}}]}},
-  "KeyItemsDecisions": {{"title": "Key Decisions", "blocks": [{{"content": "Decision - rationale - owner/date"}}]}},
-  "ImmediateActionItems": {{"title": "Action Items", "blocks": [{{"content": "[Owner] will [action] by [deadline]"}}]}},
-  "NextSteps": {{"title": "Next Steps", "blocks": [{{"content": "What happens next - owner - timeline"}}]}},
-  "CriticalDeadlines": {{"title": "Deadlines", "blocks": [{{"content": "[Date] - [Deliverable] - Owner"}}]}},
-  "MeetingNotes": {{"meeting_name": "Same as MeetingName", "sections": [{{"title": "Topic", "blocks": [{{"content": "Discussion detail"}}]}}]}}
+  "MeetingName": "Specific title describing what was actually discussed",
+  "People": {{"title": "Participants", "blocks": [{{"content": "Full Name - Role (or Speaker 1 if name unknown)"}}]}},
+  "SessionSummary": {{"title": "Executive Summary", "blocks": [{{"content": "2-4 sentences: what was discussed, what was decided, what is next"}}]}},
+  "KeyItemsDecisions": {{"title": "Key Decisions", "blocks": [{{"content": "Decision: [what] | Why: [rationale or driving context] | Owner: [name or Unassigned]"}}]}},
+  "ImmediateActionItems": {{"title": "Action Items", "blocks": [{{"content": "Name (or Unassigned) will [specific task] by [date or no deadline stated]"}}]}},
+  "NextSteps": {{"title": "Next Steps", "blocks": [{{"content": "What happens next - who is responsible - when"}}]}},
+  "CriticalDeadlines": {{"title": "Important Deadlines", "blocks": [{{"content": "Date or timeframe - Deliverable - Owner"}}]}},
+  "MeetingNotes": {{
+    "meeting_name": "Same as MeetingName",
+    "sections": [
+      {{"title": "Topic Being Discussed", "blocks": [{{"content": "Key points, context, tradeoffs, what was said"}}]}},
+      {{"title": "Open Questions", "blocks": [{{"content": "Question that was raised but not resolved - who raised it"}}]}}
+    ]
+  }}
 }}
-Template-specific rules:
-- Put each decision exactly once in KeyItemsDecisions.
-- If the meeting reaches a decision, KeyItemsDecisions must not be empty.
-- Put each action exactly once in ImmediateActionItems.
-- Do not create MeetingNotes sections named exactly "Participants", "Executive Summary", "Key Decisions", "Action Items", "Next Steps", "Deadlines".
+
+REQUIRED RULES — every rule is mandatory:
+R1. People MUST NOT be empty. Extract every speaker and named person from the transcript. Use "Speaker 1", "Speaker 2" for unnamed voices. This section must always have content.
+R2. MeetingNotes MUST have at least 2 sections with real content. Always include an "Open Questions" section for anything discussed but not resolved. This section must never be empty.
+R3. KeyItemsDecisions: every block MUST state WHY the decision was made (rationale, context, or driver). A question or vague observation is NOT a decision — omit it. Leave this section empty if no real decisions were made rather than inventing decisions.
+R4. ImmediateActionItems: every block must name a specific person or "Unassigned". Never write generic "participants will..." statements. Never write "[Owner]".
+R5. CriticalDeadlines: use real dates or relative timeframes ("end of this week", "July 2026"). Leave empty rather than writing "[Date]" or "[Deadline]".
+R6. No bracket placeholders anywhere in output: [Owner] → real name or "Unassigned", [Date] → real date or "no deadline stated", [deadline] → same, [Role] → real role or omit.
+R7. Each decision appears exactly once (in KeyItemsDecisions). Each action appears exactly once (in ImmediateActionItems). No duplication across sections.
+R8. SessionSummary: 2-4 sentences maximum. Cover purpose, outcome, and next step. Never exceed 6 sentences.
 {global_rules}
 """,
         "daily_standup": f"""Generate Daily Standup notes as valid JSON:
@@ -664,13 +680,16 @@ async def process_transcript_background(
         final_summary = _dedupe_summary_content(final_summary)
 
         # Save final result
-        if all_json_data:
+        if all_json_data and _summary_has_substantive_content(final_summary):
             await db.update_process(
                 process_id, status="completed", result=final_summary
             )
             logger.info(f"Background processing completed for process_id: {process_id}")
         else:
-            error_msg = "Summary generation failed: No chunks were processed successfully. Check logs for specific errors."
+            error_msg = (
+                "Summary generation failed: No substantive notes were produced. "
+                "Check model output validation logs for specific errors."
+            )
             await db.update_process(process_id, status="failed", error=error_msg)
             logger.error(
                 f"Background processing failed for process_id: {process_id} - {error_msg}"
@@ -714,10 +733,11 @@ async def generate_notes_with_gemini_background(
     meeting_title: str,
     custom_context: str,
     user_email: str,
-    use_audio_context: bool = True,
+    use_audio_context: bool = False,
     audio_mode: str = "auto",
     audio_url: str = "",
     max_audio_minutes: int = 120,
+    user_template: Optional[str] = None,
 ):
     """
     Background task to generate notes using Gemini.
@@ -759,6 +779,8 @@ async def generate_notes_with_gemini_background(
                 if inferred and inferred not in names:
                     names.append(inferred)
         return names, emails
+
+    _notes_start_ms = time.monotonic() * 1000
 
     try:
         calendar_event_context = await db.get_calendar_event_context_for_meeting(
@@ -824,6 +846,10 @@ async def generate_notes_with_gemini_background(
         logger.warning(f"Could not load in-memory AI engine for pinned: {e}")
         pass
 
+    ai_suggested_items: list = []
+    ai_meeting_summary: str = ""
+    _ai_host_state_for_pipeline: dict = {}
+
     if not pinned_texts:
         try:
             import json
@@ -835,14 +861,25 @@ async def generate_notes_with_gemini_background(
                 meta = latest_session["metadata"]
                 if isinstance(meta, str) and meta.strip().startswith("{"):
                     meta = json.loads(meta)
-                ai_state = (
-                    meta.get("ai_host_state", {}) if isinstance(meta, dict) else {}
-                )
+                ai_state: dict = {}
+                if isinstance(meta, dict):
+                    state_path = meta.get("ai_host_state_path")
+                    if state_path:
+                        from app.services.document_storage import DocumentStorageService
+                        loaded = await DocumentStorageService.load_ai_host_state(state_path)
+                        ai_state = loaded or {}
+                    else:
+                        # Backward compat: inline blob (pre-migration sessions)
+                        ai_state = meta.get("ai_host_state") or {}
+                _ai_host_state_for_pipeline = ai_state
                 pinned_items = ai_state.get("pinned_items", [])
                 for item in pinned_items:
                     pinned_texts.append(
                         f"- {item.get('title', 'Item')}: {item.get('content', '')}"
                     )
+                # Load suggested items and running summary — currently unused in notes
+                ai_suggested_items = ai_state.get("suggested_items", [])
+                ai_meeting_summary = ai_state.get("meeting_summary", "") or ""
         except Exception as e:
             logger.warning(f"Failed to fetch pinned items from DB: {e}")
             pass
@@ -853,6 +890,65 @@ async def generate_notes_with_gemini_background(
             + "\n".join(pinned_texts)
         )
         template_prompt += "\n(You MUST ensure all the above pinned items are thoroughly represented in the generated notes.)"
+
+    # Inject AI participant extractions — decisions/actions/risks captured live during meeting
+    if ai_suggested_items:
+        by_type: dict = {}
+        for item in ai_suggested_items:
+            etype = item.get("event_type") or "other"
+            by_type.setdefault(etype, []).append(item)
+
+        type_labels = {
+            "decision_candidate": "Decisions captured live",
+            "follow_up_needed": "Action items captured live",
+            "risk_signal": "Risks flagged",
+            "ai_insight": "Key metrics & observations",
+            "open_discussion": "Open discussions",
+        }
+
+        def _fmt_item(it: dict) -> str:
+            title = it.get("title", "")
+            content = it.get("content", "")
+            meta = it.get("metadata") or {}
+            parts = [f"  - {title}: {content}"]
+            if meta.get("rationale"):
+                parts.append(f"    Why: {meta['rationale']}")
+            if meta.get("room_consensus"):
+                parts.append(f"    Consensus: {meta['room_consensus']}")
+            if meta.get("owner"):
+                parts.append(f"    Owner: {meta['owner']}")
+            if meta.get("due_date"):
+                parts.append(f"    Due: {meta['due_date']}")
+            if meta.get("why"):
+                parts.append(f"    Reason: {meta['why']}")
+            if meta.get("severity"):
+                parts.append(f"    Severity: {meta['severity']}")
+            if meta.get("mitigation"):
+                parts.append(f"    Mitigation: {meta['mitigation']}")
+            if meta.get("position_a"):
+                parts.append(f"    Position A: {meta['position_a']}")
+            if meta.get("position_b"):
+                parts.append(f"    Position B: {meta['position_b']}")
+            if meta.get("stakes"):
+                parts.append(f"    Stakes: {meta['stakes']}")
+            return "\n".join(parts)
+
+        lines = ["AI Participant Extractions (captured in real time — treat as high-confidence signals):"]
+        for etype, items in by_type.items():
+            label = type_labels.get(etype, etype.replace("_", " ").title())
+            lines.append(f"\n{label}:")
+            for it in items:
+                lines.append(_fmt_item(it))
+        template_prompt += "\n\n" + "\n".join(lines)
+        template_prompt += "\n(Use the above to populate KeyItemsDecisions, ImmediateActionItems, and MeetingNotes accurately.)"
+
+    # Inject running meeting summary maintained by AI participant
+    if ai_meeting_summary and ai_meeting_summary.strip():
+        template_prompt += (
+            "\n\nRunning Meeting Summary (maintained live by AI participant — highest fidelity source):\n"
+            + ai_meeting_summary.strip()
+            + "\n(Use this summary to inform SessionSummary and MeetingNotes content.)"
+        )
     # -------------------------------------------------------------
 
     if calendar_context_lines:
@@ -1220,12 +1316,48 @@ async def generate_notes_with_gemini_background(
         notes_provider = os.getenv("NOTES_SUMMARY_PROVIDER", "gemini").lower().strip()
         model_name = os.getenv("NOTES_SUMMARY_MODEL", GEMINI_DEFAULT_MODEL).strip()
 
+        # 1b. Try structured extraction + synthesis pipeline (quality upgrade).
+        #     Uses EnrichedStructuredFacts from AI participant (Path A) or batch
+        #     extraction passes (Path B). Falls back to existing flow if it fails.
+        notes_pipeline_enabled = os.getenv("NOTES_PIPELINE_ENABLED", "true").lower() == "true"
+        if notes_pipeline_enabled:
+            try:
+                async def _llm_fast(prompt: str) -> str:
+                    return await _llm_gateway.generate(
+                        task="notes_extract",
+                        prompt=prompt,
+                        user_email=user_email,
+                    )
+
+                async def _llm_notes(prompt: str, json_mode: bool = True) -> str:
+                    return await _llm_gateway.generate(
+                        task="notes",
+                        prompt=prompt,
+                        user_email=user_email,
+                        json_mode=json_mode,
+                        model_overrides={notes_provider: model_name},
+                    )
+
+                pipeline_json = await generate_notes_from_facts(
+                    transcript=full_transcript_text,
+                    template_id=template_id,
+                    calendar_lines=calendar_context_lines,
+                    ai_host_state=_ai_host_state_for_pipeline or None,
+                    llm_fast_fn=_llm_fast,
+                    llm_notes_fn=_llm_notes,
+                    user_template=user_template,
+                    meeting_id=meeting_id,
+                )
+                if pipeline_json:
+                    all_json_data = [pipeline_json]
+                    metadata["notes_prompt_version"] = "v3_pipeline"
+                    logger.info("[Notes] Pipeline succeeded for meeting %s", meeting_id)
+            except Exception as pipe_err:
+                logger.warning("[Notes] Pipeline failed for %s (%s) — falling back to legacy flow", meeting_id, pipe_err)
+
         # 2. Try multimodal generation first when audio context is allowed.
-        # Defaults to ON so the model can ground notes in the actual audio
-        # (better quality for Hindi/code-mixed meetings). Set NOTES_AUDIO_ENABLED=false
-        # to force transcript-only.
         notes_audio_enabled = (
-            os.getenv("NOTES_AUDIO_ENABLED", "true").lower() == "true"
+            os.getenv("NOTES_AUDIO_ENABLED", "false").lower() == "true"
         )
         allow_audio = bool(use_audio_context) and notes_audio_enabled and notes_provider in ("gemini", "openai")
         effective_audio_mode = audio_mode or os.getenv(
@@ -1337,6 +1469,22 @@ async def generate_notes_with_gemini_background(
 
         # 4. Get template-specific structure
         final_result = get_template_structure(template_id)
+
+        # If the pipeline already produced a markdown field, carry it through so
+        # generate_markdown_from_structure doesn't overwrite it with an empty skeleton.
+        _pipeline_markdown: str = ""
+        if metadata.get("notes_prompt_version") == "v3_pipeline" and len(all_json_data) == 1:
+            try:
+                _pr = json.loads(all_json_data[0])
+                if isinstance(_pr, dict) and _pr.get("markdown"):
+                    _pipeline_markdown = _pr["markdown"]
+                    # Carry classification metadata into final_result for storage
+                    if _pr.get("_detected_type"):
+                        final_result["_detected_type"] = _pr["_detected_type"]
+                    if _pr.get("_meta"):
+                        final_result["_meta"] = _pr["_meta"]
+            except Exception:
+                pass
         final_result["MeetingName"] = ""
         if "MeetingNotes" in final_result:
             final_result["MeetingNotes"]["meeting_name"] = ""
@@ -1434,7 +1582,6 @@ async def generate_notes_with_gemini_background(
             final_result["MeetingNotes"]["meeting_name"] = final_result["MeetingName"]
 
         final_result = _dedupe_summary_content(final_result)
-        final_result = _ensure_decision_blocks(final_result, full_transcript_text)
         final_result = await _translate_summary_to_english(
             final_result,
             user_email=user_email,
@@ -1442,9 +1589,32 @@ async def generate_notes_with_gemini_background(
         )
         final_result = _dedupe_summary_content(final_result)
 
-        # 6. Convert final_result to Markdown
-        markdown_output = generate_markdown_from_structure(final_result, template_id)
+        # 6. Convert final_result to Markdown.
+        # Pipeline path: already has markdown — use it directly instead of
+        # regenerating from the empty structured skeleton.
+        if _pipeline_markdown:
+            markdown_output = _pipeline_markdown
+        else:
+            markdown_output = generate_markdown_from_structure(final_result, template_id)
         final_result["markdown"] = markdown_output
+
+        if not _summary_has_substantive_content(final_result):
+            error_msg = (
+                "Notes generation failed: completed model call produced no substantive content."
+            )
+            metadata["fallback_reason"] = metadata.get("fallback_reason") or "empty_notes"
+            await db.update_process(
+                process_id,
+                status="failed",
+                error=error_msg,
+                metadata=metadata,
+            )
+            logger.error(
+                "Background notes generation failed for meeting %s: %s",
+                meeting_id,
+                error_msg,
+            )
+            return
 
         await db.update_process(
             process_id,
@@ -1452,6 +1622,23 @@ async def generate_notes_with_gemini_background(
             result=final_result,
             metadata=metadata,
         )
+
+        try:
+            from services.posthog_analytics import track_notes_generated
+            _input_est = len(full_transcript_text) // 4
+            _output_est = len(markdown_output) // 4
+            track_notes_generated(
+                meeting_id=meeting_id,
+                user_email=user_email,
+                model=model_name or GEMINI_DEFAULT_MODEL,
+                input_tokens=_input_est,
+                output_tokens=_output_est,
+                duration_ms=time.monotonic() * 1000 - _notes_start_ms,
+                meeting_type=metadata.get("notes_prompt_version", "unknown"),
+                success=True,
+            )
+        except Exception:
+            pass
 
         # 7. Calendar post-processing hooks: recap email + optional writeback.
         try:
@@ -1575,6 +1762,19 @@ async def generate_notes_with_gemini_background(
 
     except Exception as e:
         logger.error(f"Failed to generate notes: {e}", exc_info=True)
+        try:
+            from services.posthog_analytics import track_notes_generated
+            track_notes_generated(
+                meeting_id=meeting_id,
+                user_email=user_email,
+                model=GEMINI_DEFAULT_MODEL,
+                input_tokens=0,
+                output_tokens=0,
+                duration_ms=time.monotonic() * 1000 - _notes_start_ms,
+                success=False,
+            )
+        except Exception:
+            pass
         # Update process to failed
         try:
             await db.update_process(
@@ -2015,6 +2215,10 @@ async def save_transcript(
         # Save segments (batch)
         await db.save_meeting_transcripts_batch(meeting_id, data.transcripts)
 
+        # Persist user's verbatim notes (only if non-empty)
+        if data.user_notes and data.user_notes.strip():
+            await db.update_meeting_user_notes(meeting_id, data.user_notes.strip())
+
         # CRITICAL FIX: Ensure audio folder matches meeting_id
         # The recorder might have stored files under session_id. We must rename it to meeting_id
         # so that finalize_recording and diarization can find it.
@@ -2044,9 +2248,9 @@ async def save_transcript(
             async with db._get_connection() as conn:
                 await conn.execute(
                     """
-                    INSERT INTO summary_processes (meeting_id, status, start_time, end_time)
-                    VALUES ($1, 'finalizing_audio', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                    ON CONFLICT (meeting_id) DO UPDATE SET status = 'finalizing_audio'
+                    INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, start_time, end_time)
+                    VALUES ($1, 'finalizing_audio', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    ON CONFLICT (meeting_id) DO UPDATE SET status = 'finalizing_audio', updated_at = CURRENT_TIMESTAMP
                     """,
                     meeting_id
                 )
@@ -2076,6 +2280,26 @@ async def save_transcript(
                     )
 
             if skip_post_finalize:
+                # The WS close path already called finalize_recording, but it fired
+                # _trigger_notes_generation BEFORE this save-transcript arrived, so
+                # has_transcript_segments() returned False and notes were skipped.
+                # Transcript is in DB now — queue the notes task directly.
+                try:
+                    try:
+                        from ...tasks.generate_notes import generate_meeting_notes_task
+                    except (ImportError, ValueError):
+                        from tasks.generate_notes import generate_meeting_notes_task
+                    generate_meeting_notes_task.delay(
+                        meeting_id=meeting_id,
+                        user_email=current_user.email,
+                        source="live_meeting",
+                    )
+                    logger.info(
+                        "📝 Queued notes task for live meeting %s (post-save, session was finalizing)",
+                        meeting_id,
+                    )
+                except Exception as notes_err:
+                    logger.warning("Could not queue notes task for %s: %s", meeting_id, notes_err)
                 return {
                     "message": "Transcript saved successfully",
                     "meeting_id": meeting_id,
@@ -2165,6 +2389,10 @@ async def get_summary(meeting_id: str, current_user: User = Depends(get_current_
             if "markdown" in summary_data:
                 transformed_data["markdown"] = summary_data["markdown"]
 
+            # Classification metadata — always expose so UI can show type/confidence/secondary
+            if "_meta" in summary_data:
+                transformed_data["_meta"] = summary_data["_meta"]
+
             # Map backend sections
             section_mapping = {}
             for backend_key, frontend_key in section_mapping.items():
@@ -2173,6 +2401,8 @@ async def get_summary(meeting_id: str, current_user: User = Depends(get_current_
 
             if "MeetingNotes" in summary_data:
                 transformed_data["MeetingNotes"] = summary_data["MeetingNotes"]
+
+        is_terminal_status = status in {"completed", "failed"}
 
         return JSONResponse(
             content={
@@ -2250,6 +2480,7 @@ async def generate_detailed_notes(
             request.audio_mode,
             request.audio_url,
             request.max_audio_minutes,
+            getattr(request, "user_template", None),
         )
 
         return JSONResponse(
@@ -2283,7 +2514,7 @@ async def generate_notes_for_meeting(
 
     try:
         actual_meeting_id = meeting_id
-        template_id = "standard_meeting"
+        template_id = "auto"
         custom_context = ""
         use_audio_context = os.getenv("NOTES_AUDIO_ENABLED", "false").lower() == "true"
         audio_mode = os.getenv("NOTES_AUDIO_DEFAULT_MODE", "auto")
@@ -2293,7 +2524,9 @@ async def generate_notes_for_meeting(
         if request:
             template_id = request.template_id or "standard_meeting"
             custom_context = request.custom_context or ""
-            use_audio_context = request.use_audio_context
+            # env var is master switch — request body cannot override it to True
+            if os.getenv("NOTES_AUDIO_ENABLED", "false").lower() == "true":
+                use_audio_context = request.use_audio_context
             audio_mode = request.audio_mode or audio_mode
             audio_url = request.audio_url or ""
             max_audio_minutes = request.max_audio_minutes or max_audio_minutes
@@ -2338,6 +2571,7 @@ async def generate_notes_for_meeting(
             audio_mode,
             audio_url,
             max_audio_minutes,
+            getattr(request, "user_template", None),
         )
 
         return JSONResponse(
@@ -2401,3 +2635,40 @@ async def refine_notes(
     except Exception as e:
         logger.error(f"Error in refine_notes: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ── Decision Memory endpoints ─────────────────────────────────────────────────
+
+@router.get("/api/decisions")
+async def search_decisions(
+    query: str,
+    limit: int = 20,
+    current_user=Depends(get_current_user),
+):
+    """
+    Full-text search over all persisted decision records.
+
+    Useful for queries like:
+      "Why did we choose Postgres over MySQL?"
+      "What decisions were made about onboarding?"
+    """
+    if not query or not query.strip():
+        raise HTTPException(status_code=400, detail="query parameter is required")
+    if limit < 1 or limit > 100:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 100")
+
+    results = await db.search_decision_records(query=query.strip(), limit=limit)
+    return {"results": results, "count": len(results)}
+
+
+@router.get("/api/decisions/{meeting_id}")
+async def get_meeting_decisions(
+    meeting_id: str,
+    current_user=Depends(get_current_user),
+):
+    """Return all persisted decision records for a specific meeting."""
+    if not await rbac.can(current_user, "view", meeting_id):
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    results = await db.get_decisions_for_meeting(meeting_id=meeting_id)
+    return {"meeting_id": meeting_id, "decisions": results, "count": len(results)}

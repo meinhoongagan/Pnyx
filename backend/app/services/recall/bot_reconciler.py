@@ -14,6 +14,7 @@ AudioSessionReconciler.
 import asyncio
 import logging
 import os
+import uuid
 from typing import Optional
 
 try:
@@ -38,6 +39,12 @@ class BotReconciler:
         self._manager: Optional[RecallManager] = None
         self._task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
+        # Single-flight across workers: the reconciler runs in-process per
+        # gunicorn/uvicorn worker, so N workers would race on the same stuck
+        # bots and issue duplicate remove_bot calls. A short-lived Redis lock
+        # ensures only one worker reconciles per interval.
+        self._lock_key = "recall:reconciler:lock"
+        self._worker_id = f"{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
     def start(self):
         if not self.enabled:
@@ -74,11 +81,17 @@ class BotReconciler:
 
         while not self._stop_event.is_set():
             try:
-                result = await self._manager.reconcile_stuck_bots(
-                    stuck_after_minutes=self.stuck_after_minutes
-                )
-                if result.get("reconciled"):
-                    logger.info("[BotReconciler] %s", result)
+                if await self._acquire_lock():
+                    try:
+                        result = await self._manager.reconcile_stuck_bots(
+                            stuck_after_minutes=self.stuck_after_minutes
+                        )
+                        if result.get("reconciled"):
+                            logger.info("[BotReconciler] %s", result)
+                    finally:
+                        await self._release_lock()
+                else:
+                    logger.debug("[BotReconciler] lock held by another worker, skipping cycle")
             except Exception as e:
                 logger.error("[BotReconciler] Loop error: %s", e, exc_info=True)
             try:
@@ -87,3 +100,42 @@ class BotReconciler:
                 )
             except asyncio.TimeoutError:
                 pass
+
+    async def _acquire_lock(self) -> bool:
+        """Try to become the single reconciler for this cycle.
+
+        Returns True only if we set the lock. If Redis is unavailable we fail
+        OPEN (return True) so reconciliation still runs in a single-worker /
+        degraded deployment — the watchdog must never silently stop.
+        """
+        redis = getattr(self._manager, "redis", None)
+        if redis is None:
+            return True
+        # EX is a crash safety-net (interval + grace); we release explicitly in
+        # the happy path so the next interval's winner can re-acquire promptly.
+        ttl = self.interval_seconds + 30
+        try:
+            return bool(
+                await redis.set(self._lock_key, self._worker_id, nx=True, ex=ttl)
+            )
+        except Exception as e:
+            logger.warning("[BotReconciler] lock acquire failed, running unguarded: %s", e)
+            return True
+
+    async def _release_lock(self) -> None:
+        """Release only if we still own the lock (compare-and-delete).
+
+        Done in two ops rather than a Lua script for portability; the tiny
+        TOCTOU window is harmless here because the EX safety-net means a stale
+        lock self-heals and reconciliation is idempotent.
+        """
+        redis = getattr(self._manager, "redis", None)
+        if redis is None:
+            return
+        try:
+            current = await redis.get(self._lock_key)
+            current = current.decode() if isinstance(current, (bytes, bytearray)) else current
+            if current == self._worker_id:
+                await redis.delete(self._lock_key)
+        except Exception as e:
+            logger.debug("[BotReconciler] lock release failed (will expire): %s", e)

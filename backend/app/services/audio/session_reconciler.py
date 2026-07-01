@@ -147,6 +147,18 @@ class AudioSessionReconciler:
             if not meeting_id or not session_id:
                 continue
             try:
+                # Skip sessions where a previous repair already found no audio data —
+                # retrying infinitely when there are no PCM chunks just generates log noise.
+                raw_meta = session.get("metadata") or {}
+                if isinstance(raw_meta, str):
+                    import json as _json
+                    try:
+                        raw_meta = _json.loads(raw_meta)
+                    except Exception:
+                        raw_meta = {}
+                if raw_meta.get("repair_attempted") and not raw_meta.get("repair_result"):
+                    continue
+
                 healthy, health = await post_service._assess_recording_health(
                     meeting_id=meeting_id,
                     artifact_path=f"{meeting_id}/recording.wav",

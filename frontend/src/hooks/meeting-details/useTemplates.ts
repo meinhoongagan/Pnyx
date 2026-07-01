@@ -9,20 +9,21 @@ export function useTemplates() {
     name: string;
     description: string;
   }>>([]);
-  const [selectedTemplate, setSelectedTemplate] = useState<string>('standard_meeting');
+  const [selectedTemplate, setSelectedTemplate] = useState<string>('auto');
   const [templateChanged, setTemplateChanged] = useState<boolean>(false);
   const previousTemplateRef = useRef<string | null>(null);
+  const [userTemplate, setUserTemplateState] = useState<string>('');
 
   // Fetch available templates on mount
   useEffect(() => {
-    // Mock templates for web version
     const templates = [
-      { id: 'standard_meeting', name: 'Standard Meeting', description: 'Standard meeting summary with key points and action items' },
-      { id: 'smart_notes', name: 'Freestyle', description: 'No fixed structure. Lets the AI shape the notes directly from the transcript.' },
+      { id: 'auto', name: 'Auto-Structure', description: 'AI picks the best structure for this meeting type' },
+      { id: 'standard_meeting', name: 'Standard Meeting', description: 'Structured summary with decisions, actions, and discussion topics' },
       { id: 'daily_standup', name: 'Daily Standup', description: 'Concise update on progress, plans, and blockers' },
-      { id: 'interview', name: 'Interview', description: 'Candidate assessment and key discussion points' },
-      { id: 'brainstorming', name: 'Brainstorming', description: 'Capture ideas, suggestions, and creative concepts' },
-      { id: 'standup', name: 'Stand Up', description: 'Quick standup format with updates, blockers, and actions' }
+      { id: 'brainstorming', name: 'Brainstorming', description: 'Capture ideas, selected direction, and next steps' },
+      { id: 'interview', name: 'Interview', description: 'Candidate assessment and hiring recommendation' },
+      { id: 'project_kickoff', name: 'Project Kickoff', description: 'Scope, decisions, risks, and milestones' },
+      { id: 'custom', name: 'Custom Template...', description: 'Define your own notes structure' },
     ];
     setAvailableTemplates(templates);
   }, []);
@@ -52,13 +53,27 @@ export function useTemplates() {
     setTemplateChanged(false);
   }, []);
 
+  // Persist custom template text to localStorage
+  const setUserTemplate = useCallback((template: string) => {
+    setUserTemplateState(template);
+    if (template) {
+      localStorage.setItem('userNotesTemplate', template);
+    } else {
+      localStorage.removeItem('userNotesTemplate');
+    }
+  }, []);
+
   // Load template preference from localStorage on mount
   useEffect(() => {
     const savedTemplate = localStorage.getItem('selectedTemplate');
     if (savedTemplate) {
       setSelectedTemplate(savedTemplate);
     } else {
-      setSelectedTemplate('standard_meeting');
+      setSelectedTemplate('auto');
+    }
+    const savedUserTemplate = localStorage.getItem('userNotesTemplate');
+    if (savedUserTemplate) {
+      setUserTemplateState(savedUserTemplate);
     }
   }, []);
 
@@ -68,5 +83,7 @@ export function useTemplates() {
     handleTemplateSelection,
     templateChanged,
     acknowledgeTemplateChange,
+    userTemplate,
+    setUserTemplate,
   };
 }

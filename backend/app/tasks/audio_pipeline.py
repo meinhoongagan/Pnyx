@@ -360,6 +360,12 @@ async def _finalize_session_async(session_id: str):
             result.get("error"),
         )
         if result.get("status") == "completed":
+            # Offload ai_host_state blob from JSONB to object storage now that recording is done.
+            try:
+                await db.offload_ai_host_state(session_id)
+            except Exception as _oe:
+                logger.warning("[CeleryAudio] ai_host_state offload failed for %s: %s", session_id, _oe)
+
             postprocess_enabled = (
                 os.getenv("AUDIO_POSTPROCESS_ENABLED", "true").lower() == "true"
             )

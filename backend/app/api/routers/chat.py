@@ -206,7 +206,27 @@ async def chat_meeting(
             user_email=current_user.email,
         )
 
-        return StreamingResponse(stream_generator, media_type="text/plain")
+        async def _tracked_stream():
+            _output_chars = 0
+            async for chunk in stream_generator:
+                _output_chars += len(chunk)
+                yield chunk
+            try:
+                from services.posthog_analytics import track_chat_message
+                import os as _os
+                _model = request.model_name or _os.getenv("GEMINI_DEFAULT_MODEL", "gemini-3.5-flash")
+                track_chat_message(
+                    user_email=current_user.email,
+                    meeting_id=request.meeting_id,
+                    model=_model,
+                    input_tokens=len(request.question) // 4,
+                    output_tokens=_output_chars // 4,
+                    context_type="live" if full_text else "history",
+                )
+            except Exception:
+                pass
+
+        return StreamingResponse(_tracked_stream(), media_type="text/plain")
 
     except HTTPException:
         raise
@@ -228,7 +248,7 @@ async def catch_up(
         notes_provider = os.getenv("NOTES_SUMMARY_PROVIDER", "gemini").lower().strip()
         if (not request.model or request.model == "gemini") and notes_provider == "openai":
             request.model = "openai"
-            request.model_name = os.getenv("NOTES_SUMMARY_MODEL", "gpt-5.4").strip()
+            request.model_name = os.getenv("NOTES_SUMMARY_MODEL", "gpt-4o-mini").strip()
             logger.info("Overriding Gemini catch-up model to OpenAI due to NOTES_SUMMARY_PROVIDER setting")
 
         logger.info(
@@ -409,7 +429,7 @@ Quick Catch-Up Summary:"""
                             
                             from openai import AsyncOpenAI
                             client = AsyncOpenAI(api_key=openai_key)
-                            openai_model = os.getenv("NOTES_SUMMARY_MODEL", "gpt-5.4").strip()
+                            openai_model = os.getenv("NOTES_SUMMARY_MODEL", "gpt-4o-mini").strip()
                             stream = await client.chat.completions.create(
                                 messages=[{"role": "user", "content": catch_up_prompt}],
                                 model=openai_model,

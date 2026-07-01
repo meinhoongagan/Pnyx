@@ -196,6 +196,21 @@ class PostRecordingService:
                                 f"📦 PCM chunks detected for {meeting_id}, ignoring compressed archive to ensure full merge."
                             )
 
+                # When audio recording is disabled there are no PCM chunks to merge.
+                # Skip the merge entirely and go straight to notes generation.
+                audio_recording_enabled = os.getenv("ENABLE_AUDIO_RECORDING", "true").lower() == "true"
+                if not audio_recording_enabled:
+                    logger.info(
+                        "⏭️ Audio recording disabled — skipping merge for %s, triggering notes directly.",
+                        meeting_id,
+                    )
+                    result["status"] = "completed"
+                    if trigger_diarization:
+                        asyncio.create_task(self._trigger_diarization(meeting_id, user_email))
+                    if trigger_notes:
+                        asyncio.create_task(self._trigger_notes_generation(meeting_id, user_email))
+                    return result
+
                 if self.storage_type == "gcp":
                     logger.info(f"☁️ GCP mode: merging PCM in backend for {meeting_id}")
                     merged = await self._merge_gcp_chunks_to_wav(meeting_id)
@@ -1082,15 +1097,14 @@ class PostRecordingService:
                         continue
 
                 if not has_audio:
+                    # Live meetings save transcript via POST /save-transcript after WS closes.
+                    # That path now queues the notes task directly, so we just skip here.
+                    # Only delete if this is clearly a bot meeting with nothing at all.
                     logger.info(
-                        "🗑️ Meeting %s finalized with no transcript and no audio. "
-                        "Deleting empty meeting.",
+                        "⏭️ Meeting %s has no transcript and no audio — "
+                        "notes will be triggered by save-transcript path (live) or skipped (empty).",
                         meeting_id,
                     )
-                    try:
-                        await db.delete_meeting(meeting_id)
-                    except Exception as e:
-                        logger.error("Failed to delete empty meeting %s: %s", meeting_id, e)
                     return
 
                 logger.warning(

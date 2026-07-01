@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Required for reading the local Calendar.app database via EventKit -->
+  <key>com.apple.security.personal-information.calendars</key>
+  <true/>
+  <!-- Standard sandbox entitlements for Tauri apps -->
+  <key>com.apple.security.app-sandbox</key>
+  <false/>
+</dict>
+</plist>

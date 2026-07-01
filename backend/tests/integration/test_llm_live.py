@@ -191,3 +191,96 @@ async def test_chat_meeting_endpoint_real_llm(async_client, monkeypatch):
     assert len(response.text.strip()) > 0, (
         f"Expected non-empty streamed response from {provider}:{model}"
     )
+
+
+# ---------------------------------------------------------------------------
+# AI Participant pydantic-ai agent tool-call loop test
+# ---------------------------------------------------------------------------
+
+@pytest.mark.anyio
+async def test_ai_participant_agent_tool_calls():
+    """Full pydantic-ai agent loop with real model and tool calls.
+
+    This is the exact code path that runs during a live meeting.
+    Tests that the configured model can:
+      - accept a meeting transcript prompt
+      - call at least one structured tool (add_key_metric / flag_decision / etc.)
+      - complete the loop without raising
+
+    If this passes, insights will appear during a real meeting.
+    If this fails, the model/pydantic-ai combination is broken before you start.
+    """
+    provider = _ai_participant_provider()
+    model_name = _ai_participant_model()
+    _skip_if_no_key(provider)
+
+    from pydantic_ai import Agent
+    from pydantic_ai.models.openai import OpenAIModel
+    from pydantic_ai.models.openai import OpenAIProvider
+    from pydantic_ai.models.gemini import GeminiModel
+    try:
+        from pydantic_ai.providers.google_gla import GoogleGLAProvider
+    except ImportError:
+        from pydantic_ai.models.gemini import GoogleGLAProvider  # type: ignore[no-redef]
+
+    api_key_map = {
+        "openai": os.getenv("OPENAI_API_KEY", ""),
+        "gemini": os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", ""),
+    }
+    api_key = api_key_map.get(provider, "").strip()
+    if not api_key:
+        pytest.skip(f"No API key for provider '{provider}'")
+
+    if provider == "openai":
+        model = OpenAIModel(model_name, provider=OpenAIProvider(api_key=api_key))
+    elif provider == "gemini":
+        model = GeminiModel(model_name, provider=GoogleGLAProvider(api_key=api_key))
+    else:
+        pytest.skip(f"Provider '{provider}' not covered by this test")
+
+    # Track tool calls
+    tool_calls: list[str] = []
+
+    agent: Agent = Agent(
+        model,
+        system_prompt=(
+            "You are an AI meeting observer. When you see important meeting content, "
+            "call the appropriate tool. You MUST call at least one tool."
+        ),
+    )
+
+    @agent.tool_plain
+    def add_key_metric(title: str, content: str) -> str:
+        """Record a key metric or data point discussed in the meeting."""
+        tool_calls.append(f"add_key_metric:{title}")
+        return "recorded"
+
+    @agent.tool_plain
+    def flag_decision(title: str, content: str) -> str:
+        """Flag a decision that was made or is being discussed."""
+        tool_calls.append(f"flag_decision:{title}")
+        return "recorded"
+
+    @agent.tool_plain
+    def flag_risk(title: str, content: str) -> str:
+        """Flag a risk or blocker that was mentioned."""
+        tool_calls.append(f"flag_risk:{title}")
+        return "recorded"
+
+    transcript = (
+        "Speaker A: Our conversion rate dropped from 9.1% to 7.8% this quarter. "
+        "That's a significant decline and we need to address it. "
+        "Speaker B: We should prioritize fixing the checkout flow — it's causing drop-offs. "
+        "Speaker A: Agreed, let's make that the top priority for next sprint. "
+        "Speaker B: Also, the API latency is at 430ms which is above our 200ms target."
+    )
+
+    result = await agent.run(transcript)
+
+    assert len(tool_calls) >= 1, (
+        f"Agent completed without calling any tools. "
+        f"Provider={provider}, model={model_name}. "
+        f"Output: {result.output!r}. "
+        f"This means insights will NOT appear during meetings."
+    )
+    print(f"\n✅ Tool calls made ({len(tool_calls)}): {tool_calls}")

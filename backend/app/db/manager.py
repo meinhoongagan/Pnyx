@@ -113,7 +113,16 @@ class DatabaseManager:
         if cls._pool is None:
             if db_url:
                 db_url = db_url.strip('"').strip("'")
-            cls._pool = await asyncpg.create_pool(db_url, min_size=5, max_size=20)
+            cls._pool = await asyncpg.create_pool(
+                db_url,
+                min_size=2,
+                max_size=20,
+                # Evict idle connections after 60 s — GCP Cloud SQL / VPC firewalls can
+                # silently drop TCP connections after a few minutes of inactivity.
+                # asyncpg default is 300 s, which is too long for Cloud SQL.
+                max_inactive_connection_lifetime=60.0,
+                command_timeout=60.0,
+            )
             logger.info("✅ Database connection pool initialized")
 
     @classmethod
@@ -170,8 +179,18 @@ class DatabaseManager:
             finally:
                 await conn.close()
         else:
-            async with self.__class__._pool.acquire() as conn:
-                yield conn
+            # Retry once on stale-connection error (pool may hand out a dead socket
+            # if GCP closed the connection before max_inactive_connection_lifetime evicted it)
+            for attempt in range(2):
+                try:
+                    async with self.__class__._pool.acquire() as conn:
+                        yield conn
+                    return
+                except asyncpg.exceptions.ConnectionDoesNotExistError:
+                    if attempt == 0:
+                        logger.warning("[DB] Stale connection from pool — retrying once")
+                    else:
+                        raise
 
     @staticmethod
     def _advisory_lock_key(lock_name: str) -> int:
@@ -215,7 +234,13 @@ class DatabaseManager:
                         """
                         UPDATE summary_processes 
                         SET status = $1, updated_at = $2, start_time = $3, error = NULL,
-                            result_object_path = NULL, result_sha256 = NULL, result_byte_size = NULL
+                            end_time = NULL,
+                            chunk_count = NULL,
+                            processing_time = NULL,
+                            metadata = NULL,
+                            result_object_path = NULL,
+                            result_sha256 = NULL,
+                            result_byte_size = NULL
                         WHERE meeting_id = $4
                         """,
                         "PENDING",
@@ -329,6 +354,7 @@ class DatabaseManager:
                         params.append(processing_time)
                         param_idx += 1
 
+                    if metadata is not None:
                         # Merge with existing metadata to preserve encryption keys from OTHER sessions
                         # (e.g., post_recording might have set encryption.audio in a different row)
                         existing_row = await conn.fetchval(
@@ -1045,7 +1071,7 @@ class DatabaseManager:
             async with self._get_connection() as conn:
                 meeting = await conn.fetchrow(
                     """
-                    SELECT id, title, created_at, updated_at, owner_id, workspace_id
+                    SELECT id, title, created_at, updated_at, owner_id, workspace_id, user_notes
                     FROM meetings
                     WHERE id = $1
                     """,
@@ -1106,6 +1132,7 @@ class DatabaseManager:
                     else None,
                     "owner_id": meeting["owner_id"],
                     "workspace_id": meeting["workspace_id"],
+                    "user_notes": meeting["user_notes"],
                     "transcripts": transcripts,
                 }
         except Exception as e:
@@ -1132,6 +1159,15 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting full transcript: {str(e)}")
             return None
+
+    async def update_meeting_user_notes(self, meeting_id: str, user_notes: str):
+        """Persist verbatim notes the user typed during the meeting."""
+        async with self._get_connection() as conn:
+            await conn.execute(
+                "UPDATE meetings SET user_notes = $1 WHERE id = $2",
+                user_notes,
+                meeting_id,
+            )
 
     async def update_meeting_title(self, meeting_id: str, new_title: str):
         """Update a meeting's title"""
@@ -2088,12 +2124,47 @@ class DatabaseManager:
         user_email: str,
         provider: str,
         events: List[Dict],
+        time_min: Optional[datetime] = None,
+        time_max: Optional[datetime] = None,
     ):
-        if not events:
-            return
-
         now = datetime.utcnow()
         async with self._get_connection() as conn:
+            if time_min and time_max:
+                event_ids = [e["event_id"] for e in events]
+                if event_ids:
+                    await conn.execute(
+                        """
+                        DELETE FROM calendar_events
+                        WHERE user_email = $1
+                          AND provider = $2
+                          AND start_time >= $3
+                          AND start_time <= $4
+                          AND event_id NOT IN (SELECT unnest($5::text[]))
+                    """,
+                        user_email,
+                        provider,
+                        time_min,
+                        time_max,
+                        event_ids,
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        DELETE FROM calendar_events
+                        WHERE user_email = $1
+                          AND provider = $2
+                          AND start_time >= $3
+                          AND start_time <= $4
+                    """,
+                        user_email,
+                        provider,
+                        time_min,
+                        time_max,
+                    )
+
+            if not events:
+                return
+
             for event in events:
                 await conn.execute(
                     """
@@ -2387,9 +2458,9 @@ class DatabaseManager:
             }
 
     async def get_upcoming_calendar_events(
-        self, user_email: str, provider: str = "google", hours: int = 12
+        self, user_email: str, provider: str = "google", hours: int = 24
     ) -> List[Dict]:
-        """Fetch all calendar events for a user within a time window from now."""
+        """Fetch calendar events starting from 30 min ago up to `hours` from now."""
 
         def _to_ist_iso(value):
             if not value:
@@ -2400,17 +2471,6 @@ class DatabaseManager:
                 return value.astimezone(IST).isoformat()
             return value
 
-        def _has_real_participants(attendees: List[Dict]) -> bool:
-            for attendee in attendees or []:
-                if isinstance(attendee, dict):
-                    email = str(attendee.get("email") or "").strip()
-                    name = str(attendee.get("name") or "").strip()
-                    if email or name:
-                        return True
-                elif str(attendee or "").strip():
-                    return True
-            return False
-
         async with self._get_connection() as conn:
             rows = await conn.fetch(
                 """
@@ -2419,8 +2479,9 @@ class DatabaseManager:
                 FROM calendar_events
                 WHERE user_email = $1
                   AND provider = $2
-                  AND start_time BETWEEN (NOW() - make_interval(hours := $3)) AND (NOW() + make_interval(hours := $3))
-                ORDER BY ABS(EXTRACT(EPOCH FROM (start_time - NOW()))) ASC
+                  AND start_time >= (NOW() - INTERVAL '30 minutes')
+                  AND start_time <= (NOW() + make_interval(hours := $3))
+                ORDER BY start_time ASC
                 LIMIT 100
             """,
                 user_email,
@@ -2436,8 +2497,6 @@ class DatabaseManager:
                     if isinstance(attendees_raw, str)
                     else attendees_raw
                 )
-                if not _has_real_participants(attendees):
-                    continue
                 upcoming_events.append(
                     {
                         "event_id": row["event_id"],
@@ -2794,6 +2853,55 @@ class DatabaseManager:
                 json.dumps(metadata_patch or {}),
                 datetime.utcnow(),
             )
+
+    async def offload_ai_host_state(self, session_id: str) -> Optional[str]:
+        """
+        Move ai_host_state from inline JSONB to object storage.
+        Returns the storage path on success, None if no state to offload or already offloaded.
+        """
+        async with self._get_connection() as conn:
+            row = await conn.fetchrow(
+                "SELECT metadata FROM recording_sessions WHERE session_id = $1",
+                session_id,
+            )
+        if not row:
+            return None
+
+        meta = row["metadata"] or {}
+        if isinstance(meta, str):
+            meta = json.loads(meta)
+
+        # Already offloaded
+        if meta.get("ai_host_state_path"):
+            return meta["ai_host_state_path"]
+
+        state = meta.get("ai_host_state")
+        if not state:
+            return None
+
+        try:
+            result = await DocumentStorageService.save_ai_host_state(session_id, state)
+        except Exception as exc:
+            logger.warning("[DB] Failed to offload ai_host_state for %s: %s", session_id, exc)
+            return None
+
+        path = result["path"]
+        # Atomically: remove inline blob, set path pointer
+        async with self._get_connection() as conn:
+            await conn.execute(
+                """
+                UPDATE recording_sessions
+                SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'ai_host_state')
+                               || jsonb_build_object('ai_host_state_path', $2::text),
+                    updated_at = $3
+                WHERE session_id = $1
+                """,
+                session_id,
+                path,
+                datetime.utcnow(),
+            )
+        logger.info("[DB] ai_host_state offloaded to storage for session %s → %s", session_id, path)
+        return path
 
     async def reset_diarization_chunk_jobs(self, meeting_id: str):
         async with self._get_connection() as conn:
@@ -3463,5 +3571,117 @@ class DatabaseManager:
                 ORDER BY b.created_at DESC
                 """,
                 user_email,
+            )
+            return [dict(r) for r in rows]
+
+    # ── Decision Memory ───────────────────────────────────────────────────────
+
+    async def save_decision_records(
+        self,
+        meeting_id: str,
+        decisions: List[Dict[str, Any]],
+        meeting_type: str = "general",
+    ) -> None:
+        """
+        Persist decision records for a meeting (idempotent — delete-then-insert).
+
+        Each dict in `decisions` must have: title, content, rationale, evidence,
+        confidence. All other fields are optional.
+
+        Written as a single transaction so a partial failure leaves the table clean.
+        """
+        if not decisions:
+            return
+        async with self._get_connection() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "DELETE FROM decision_records WHERE meeting_id = $1",
+                    meeting_id,
+                )
+                await conn.executemany(
+                    """
+                    INSERT INTO decision_records
+                        (meeting_id, title, content, rationale, evidence,
+                         meeting_type, confidence)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    """,
+                    [
+                        (
+                            meeting_id,
+                            d.get("title", "")[:500],
+                            d.get("content", "")[:2000],
+                            d.get("rationale", "")[:2000],
+                            d.get("evidence", "")[:2000],
+                            meeting_type,
+                            float(d.get("confidence", 0.8)),
+                        )
+                        for d in decisions
+                    ],
+                )
+            logger.info(
+                "[DecisionMemory] Saved %d decision(s) for meeting %s",
+                len(decisions), meeting_id,
+            )
+
+    async def search_decision_records(
+        self,
+        query: str,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """
+        Full-text search over decision records using the GIN-indexed tsvector.
+
+        Returns rows ranked by relevance (ts_rank on title, rationale, content).
+        """
+        if not query or not query.strip():
+            return []
+        async with self._get_connection() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    id::text,
+                    meeting_id,
+                    title,
+                    content,
+                    rationale,
+                    evidence,
+                    meeting_type,
+                    confidence,
+                    created_at,
+                    ts_rank(search_vector, query) AS rank
+                FROM decision_records,
+                     plainto_tsquery('english', $1) query
+                WHERE search_vector @@ query
+                ORDER BY rank DESC
+                LIMIT $2
+                """,
+                query.strip(),
+                limit,
+            )
+            return [dict(r) for r in rows]
+
+    async def get_decisions_for_meeting(
+        self,
+        meeting_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Return all decision records for a specific meeting, newest first."""
+        async with self._get_connection() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    id::text,
+                    meeting_id,
+                    title,
+                    content,
+                    rationale,
+                    evidence,
+                    meeting_type,
+                    confidence,
+                    created_at
+                FROM decision_records
+                WHERE meeting_id = $1
+                ORDER BY created_at DESC
+                """,
+                meeting_id,
             )
             return [dict(r) for r in rows]

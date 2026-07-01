@@ -117,20 +117,43 @@ class CalendarReminderScheduler:
                 headers={"Authorization": f"Bearer {access_token}"},
             )
 
-            if response.status_code == 401 and refresh_token:
-                refreshed = await self.oauth.refresh_access_token(refresh_token)
-                access_token = refreshed["access_token"]
-                await self.db.update_calendar_access_token(
-                    user_email=user_email,
-                    provider=provider,
-                    access_token=access_token,
-                    token_expires_at=refreshed["token_expires_at"],
+            if response.status_code == 401:
+                if refresh_token:
+                    try:
+                        refreshed = await self.oauth.refresh_access_token(refresh_token)
+                        access_token = refreshed["access_token"]
+                        await self.db.update_calendar_access_token(
+                            user_email=user_email,
+                            provider=provider,
+                            access_token=access_token,
+                            token_expires_at=refreshed["token_expires_at"],
+                        )
+                        response = await client.get(
+                            "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+                            params=params,
+                            headers={"Authorization": f"Bearer {access_token}"},
+                        )
+                    except httpx.HTTPStatusError as e:
+                        if e.response.status_code == 400:
+                            logger.error(
+                                f"[CalendarSync] Refresh token rejected with 400 for {user_email}. Deactivating integration."
+                            )
+                            await self.db.disconnect_calendar_integration(user_email, provider)
+                            return
+                        raise
+                else:
+                    logger.error(
+                        f"[CalendarSync] Unauthorized (401) and no refresh token for {user_email}. Deactivating integration."
+                    )
+                    await self.db.disconnect_calendar_integration(user_email, provider)
+                    return
+
+            if response.status_code == 401:
+                logger.error(
+                    f"[CalendarSync] Persistent 401 Unauthorized for {user_email} even after refresh. Deactivating integration."
                 )
-                response = await client.get(
-                    "https://www.googleapis.com/calendar/v3/calendars/primary/events",
-                    params=params,
-                    headers={"Authorization": f"Bearer {access_token}"},
-                )
+                await self.db.disconnect_calendar_integration(user_email, provider)
+                return
 
             response.raise_for_status()
             payload = response.json()
@@ -179,6 +202,8 @@ class CalendarReminderScheduler:
             user_email=user_email,
             provider=provider,
             events=events,
+            time_min=time_min,
+            time_max=time_max,
         )
 
     async def _process_due_reminders(self):
@@ -240,6 +265,9 @@ class CalendarReminderScheduler:
             logger.error(f"[Reaper] Error in reaper loop: {e}")
 
     async def _auto_join_bots(self):
+        if os.getenv("RECALL_BOT_ENABLED", "false").lower() != "true":
+            return  # Bot disabled for internal rollout — set RECALL_BOT_ENABLED=true to re-enable
+
         due = await self.db.get_due_auto_join_events()
         if due:
             logger.info(f"[CalendarReminder] Due auto-join events this cycle: {len(due)}")

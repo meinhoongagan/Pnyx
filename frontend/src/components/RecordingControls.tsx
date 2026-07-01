@@ -1,8 +1,8 @@
 'use client';
 
 import { useCallback, useState, useEffect, useRef } from 'react';
-import { useSession, getSession } from 'next-auth/react';
-import { Square, Mic, AlertCircle, X, Pause, Play } from 'lucide-react';
+import { useSession, getSession, signOut } from 'next-auth/react';
+import { Square, Mic, AlertCircle, X, Pause, Play, LogIn } from 'lucide-react';
 import { SummaryResponse } from '@/types/summary';
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
@@ -21,6 +21,7 @@ import { KeyManager } from '@/lib/crypto/key_manager';
 import { syncEncryptionPublicKey } from '@/lib/crypto/key_sync';
 import { MeetingJournal } from '@/lib/audio-streaming/MeetingJournal';
 import { toast } from 'sonner';
+import { setTrayState } from '@/lib/desktopBridge';
 
 interface RecordingControlsProps {
   isRecording: boolean;
@@ -318,12 +319,19 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   // Listen for session expiry events from api.ts
   useEffect(() => {
     const handleSessionExpired = () => {
-      console.warn('⚠️ Session expired during recording/usage');
+      console.warn('⚠️ Session expired — poisoned JWT detected, showing re-auth banner');
       setSessionError(true);
     };
 
     window.addEventListener('auth:session-expired', handleSessionExpired);
     return () => window.removeEventListener('auth:session-expired', handleSessionExpired);
+  }, []);
+
+  const handleSignInAgain = useCallback(() => {
+    // signOut clears the poisoned next-auth.session-token cookie so the
+    // RefreshAccessTokenError flag is wiped. Without this the stale JWT keeps
+    // failing on every subsequent getSession() call.
+    signOut({ callbackUrl: '/login' });
   }, []);
 
   const handleStartRecording = useCallback(async () => {
@@ -339,17 +347,21 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     startAckHandledRef.current = false;
 
     try {
-      // E2EE: Ensure Key Pair exists
-      let keys = await KeyManager.getKeyPair();
-      if (!keys) {
-        console.log('🔐 Generating new E2EE Key Pair...');
-        keys = await KeyManager.generateKeyPair();
-        await KeyManager.storeKeyPair(keys);
+      // E2EE: Ensure Key Pair exists.
+      // Non-fatal: WebCrypto can fail on desktop (WKWebView Keychain issues) —
+      // recording must work regardless of encryption state.
+      try {
+        let keys = await KeyManager.getKeyPair();
+        if (!keys) {
+          console.log('🔐 Generating new E2EE Key Pair...');
+          keys = await KeyManager.generateKeyPair();
+          await KeyManager.storeKeyPair(keys);
+        }
+        // Sync the public key so the backend encrypts artifacts to the right key.
+        await syncEncryptionPublicKey();
+      } catch (e2eeErr) {
+        console.warn('⚠️ E2EE key setup failed (recording will proceed without encryption):', e2eeErr);
       }
-
-      // Always sync the matching public key before starting a meeting.
-      // This prevents the backend from encrypting new artifacts to a stale key.
-      await syncEncryptionPublicKey();
 
       // Create new streaming audio client (uses Groq Whisper)
       const client = new AudioStreamClient(wsUrl);
@@ -385,7 +397,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
       const errorMsg = error instanceof Error ? error.message : String(error);
 
-      if (errorMsg.includes('denied') || errorMsg.includes('permission')) {
+      if (errorMsg.includes('Session expired')) {
+        // auth:session-expired event already dispatched by authFetch — banner handles it
+      } else if (errorMsg.includes('denied') || errorMsg.includes('permission')) {
         Analytics.trackRecordingPermissionDenied(errorMsg);
         setDeviceError({
           title: 'Microphone Permission Required',
@@ -571,6 +585,31 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     handleStartRecording();
   }, [onBeforeStart, handleStartRecording]);
 
+  // Desktop tray: forward "pnyx:tray-toggle" window events (emitted by desktopBridge)
+  // to the same start/stop handlers as the in-app button — single recording entry point.
+  useEffect(() => {
+    const handleTrayToggle = () => {
+      if (isRecording) {
+        void handleStopRecording();
+      } else {
+        void handleUserStartRequest();
+      }
+    };
+    window.addEventListener('pnyx:tray-toggle', handleTrayToggle);
+    return () => window.removeEventListener('pnyx:tray-toggle', handleTrayToggle);
+  }, [isRecording, handleStopRecording, handleUserStartRequest]);
+
+  // Desktop tray: keep the tray icon in sync with recording/processing state.
+  useEffect(() => {
+    if (isProcessing) {
+      void setTrayState('processing');
+    } else if (isRecording) {
+      void setTrayState('recording');
+    } else {
+      void setTrayState('idle');
+    }
+  }, [isRecording, isProcessing]);
+
   if (!renderUI) {
     return (
       <GroqApiKeyDialog
@@ -700,7 +739,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
             <button
               onClick={() => setSessionError(false)}
               className="absolute right-3 top-3 text-yellow-600 hover:text-yellow-800 transition-colors"
-              aria-label="Close alert"
+              aria-label="Dismiss"
             >
               <X className="h-4 w-4" />
             </button>
@@ -708,7 +747,14 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
               Session Expired
             </AlertTitle>
             <AlertDescription className="text-yellow-700 text-sm">
-              Your login session has expired. Recording will continue, but you may need to log in again in a new tab to save or view transcripts.
+              <p className="mb-2">Your session has expired. Sign in again to continue saving transcripts.</p>
+              <button
+                onClick={handleSignInAgain}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-yellow-600 hover:bg-yellow-700 text-white text-xs font-medium rounded transition-colors"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                Sign In Again
+              </button>
             </AlertDescription>
           </Alert>
         )}

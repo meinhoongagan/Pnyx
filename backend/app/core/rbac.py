@@ -32,7 +32,7 @@ class RBAC:
                 row = await conn.fetchrow(
                     "SELECT owner_id FROM meetings WHERE id = $1", meeting_id
                 )
-                if row and row.get("owner_id") == user.email:
+                if row and row.get("owner_id") and row.get("owner_id").lower() == user.email.lower():
                     return True
 
                 # Optional: check meeting_permissions table if it exists
@@ -41,7 +41,7 @@ class RBAC:
                         """
                         SELECT 1
                         FROM meeting_permissions
-                        WHERE meeting_id = $1 AND user_id = $2
+                        WHERE meeting_id = $1 AND LOWER(user_id) = LOWER($2)
                         LIMIT 1
                         """,
                         meeting_id,
@@ -77,7 +77,7 @@ class RBAC:
 
             # Owner access
             rows = await conn.fetch(
-                "SELECT id FROM meetings WHERE owner_id = $1", user.email
+                "SELECT id FROM meetings WHERE LOWER(owner_id) = LOWER($1)", user.email
             )
             accessible_ids.update([r["id"] for r in rows])
 
@@ -87,7 +87,7 @@ class RBAC:
                     """
                     SELECT meeting_id
                     FROM meeting_permissions
-                    WHERE user_id = $1
+                    WHERE LOWER(user_id) = LOWER($1)
                     """,
                     user.email,
                 )

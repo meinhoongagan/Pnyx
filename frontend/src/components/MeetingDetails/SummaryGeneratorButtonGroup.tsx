@@ -6,6 +6,7 @@ import {
   DialogContent,
   DialogTrigger,
   DialogTitle,
+  DialogDescription,
 } from "@/components/ui/dialog"
 import { VisuallyHidden } from "@/components/ui/visually-hidden"
 import { Button } from '@/components/ui/button';
@@ -16,10 +17,10 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Sparkles, Settings, Loader2, FileText, Check, ChevronDown } from 'lucide-react';
+import { Sparkles, Loader2, FileText, Check, ChevronDown, Pencil, X } from 'lucide-react';
 import Analytics from '@/lib/analytics';
 import { toast } from 'sonner';
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 
 interface SummaryGeneratorButtonGroupProps {
   modelConfig: ModelConfig;
@@ -30,6 +31,8 @@ interface SummaryGeneratorButtonGroupProps {
   availableTemplates: Array<{ id: string, name: string, description: string }>;
   selectedTemplate: string;
   onTemplateSelect: (templateId: string, templateName: string) => void;
+  userTemplate?: string;
+  onUserTemplateChange?: (template: string) => void;
   hasTranscripts?: boolean;
   isModelConfigLoading?: boolean;
   isDiarizedAvailable?: boolean;
@@ -45,6 +48,8 @@ export function SummaryGeneratorButtonGroup({
   availableTemplates,
   selectedTemplate,
   onTemplateSelect,
+  userTemplate,
+  onUserTemplateChange,
   hasTranscripts = true,
   isModelConfigLoading = false,
   isDiarizedAvailable = false,
@@ -52,6 +57,9 @@ export function SummaryGeneratorButtonGroup({
 }: SummaryGeneratorButtonGroupProps) {
   const [isCheckingModels, setIsCheckingModels] = useState(false);
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
+  const [templateDialogOpen, setTemplateDialogOpen] = useState(false);
+  const [draftTemplate, setDraftTemplate] = useState('');
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   if (!hasTranscripts) {
     return null;
@@ -182,20 +190,21 @@ export function SummaryGeneratorButtonGroup({
       )}
 
       {/* Template selector dropdown */}
-
-
-
-      {/* Template selector dropdown */}
       {availableTemplates.length > 0 && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
               variant="outline"
               size="sm"
-              title="Select summary template"
+              title={selectedTemplate === 'custom' && userTemplate ? 'Custom template active' : 'Select notes template'}
+              className={selectedTemplate === 'custom' && userTemplate ? 'border-blue-400 bg-blue-50' : ''}
             >
-              <FileText />
-              <span className="hidden lg:inline">Template</span>
+              <FileText className="h-4 w-4" />
+              <span className="hidden lg:inline ml-1">
+                {selectedTemplate === 'custom' && userTemplate
+                  ? 'Custom'
+                  : (availableTemplates.find(t => t.id === selectedTemplate)?.name ?? 'Template')}
+              </span>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
@@ -204,21 +213,81 @@ export function SummaryGeneratorButtonGroup({
                 key={template.id}
                 onClick={() => {
                   Analytics.trackFeatureUsed('summary_template_selected');
-                  onTemplateSelect(template.id, template.name);
+                  if (template.id === 'custom') {
+                    setDraftTemplate(userTemplate || '');
+                    setTemplateDialogOpen(true);
+                  } else {
+                    onTemplateSelect(template.id, template.name);
+                  }
                 }}
                 title={template.description}
                 className="flex items-center justify-between gap-2"
               >
                 <span>{template.name}</span>
-                {selectedTemplate === template.id && (
+                {selectedTemplate === template.id && template.id !== 'custom' && (
                   <Check className="h-4 w-4 text-green-600" />
+                )}
+                {template.id === 'custom' && userTemplate && (
+                  <Pencil className="h-4 w-4 text-blue-500" />
                 )}
               </DropdownMenuItem>
             ))}
-
+            {selectedTemplate === 'custom' && userTemplate && (
+              <DropdownMenuItem
+                onClick={() => {
+                  onUserTemplateChange?.('');
+                  onTemplateSelect('auto', 'Auto-Structure');
+                  toast.info('Custom template cleared');
+                }}
+                className="flex items-center gap-2 text-red-600"
+              >
+                <X className="h-4 w-4" />
+                <span>Clear custom template</span>
+              </DropdownMenuItem>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       )}
+
+      {/* Custom Template Editor Dialog */}
+      <Dialog open={templateDialogOpen} onOpenChange={setTemplateDialogOpen}>
+        <DialogContent className="max-w-2xl">
+          <DialogTitle>Custom Notes Template</DialogTitle>
+          <DialogDescription>
+            Define the structure you want for your meeting notes. The AI will follow your layout exactly.
+            Leave blank to let Pnyx auto-structure based on meeting type.
+          </DialogDescription>
+          <textarea
+            ref={textareaRef}
+            className="w-full h-64 p-3 mt-2 border rounded-md text-sm font-mono resize-y focus:outline-none focus:ring-2 focus:ring-blue-400"
+            placeholder={`Example:\n\n## Summary\n[2-3 sentences]\n\n## Key Decisions\n- Decision + why\n\n## Action Items\n- [ ] Task — Owner — Due date\n\n## Open Questions\n- Question that needs follow-up`}
+            value={draftTemplate}
+            onChange={(e) => setDraftTemplate(e.target.value)}
+          />
+          <div className="flex justify-end gap-2 mt-4">
+            <Button variant="outline" onClick={() => setTemplateDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              onClick={() => {
+                const trimmed = draftTemplate.trim();
+                onUserTemplateChange?.(trimmed);
+                if (trimmed) {
+                  onTemplateSelect('custom', 'Custom Template');
+                  toast.success('Custom template saved — click Generate Note to apply it');
+                } else {
+                  onTemplateSelect('auto', 'Auto-Structure');
+                  toast.info('No template set — using Auto-Structure');
+                }
+                setTemplateDialogOpen(false);
+              }}
+              className="bg-blue-600 hover:bg-blue-700 text-white"
+            >
+              Apply Template
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </ButtonGroup>
   );
 }

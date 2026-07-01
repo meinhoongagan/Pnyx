@@ -21,12 +21,18 @@ import fs from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { encode } from "next-auth/jwt";
 
 const FAKE_AUDIO_PATH = path.resolve(__dirname, "fixtures/test_audio.wav");
 const STORAGE_STATE_PATH = path.resolve(__dirname, ".auth/storage.json");
 
 const TEST_USER_EMAIL = process.env.E2E_USER_EMAIL || "test@appointy.com";
 const TEST_USER_NAME = process.env.E2E_USER_NAME || "Test User";
+// Must match the NEXTAUTH_SECRET the dev server is started with (see the
+// webServer.env block in playwright.config.ts) so the server can decode the
+// cookie we mint here.
+const NEXTAUTH_SECRET =
+    process.env.NEXTAUTH_SECRET || "test-secret-do-not-use-in-prod";
 
 async function ensureFakeAudio(): Promise<void> {
     if (existsSync(FAKE_AUDIO_PATH)) return;
@@ -62,44 +68,48 @@ async function ensureFakeAudio(): Promise<void> {
     await fs.writeFile(FAKE_AUDIO_PATH, buffer);
 }
 
-function base64UrlEncode(input: Buffer | string): string {
-    const buf = typeof input === "string" ? Buffer.from(input) : input;
-    return buf
-        .toString("base64")
-        .replace(/\+/g, "-")
-        .replace(/\//g, "_")
-        .replace(/=+$/g, "");
-}
-
 /**
- * NextAuth (v4) issues a JWE for the session cookie when JWT strategy is in
- * use.  Because creating a JWE here would require pulling in `jose`, we take a
- * simpler route: write a NextAuth-compatible storage state with the session
- * cookie set to a placeholder, and let each spec that needs auth call
- * `/api/auth/session` interception via `page.route()`.
+ * Mint a REAL NextAuth (v4) session cookie so every test starts genuinely
+ * authenticated — no per-spec `/api/auth/session` stubbing and no reliance on
+ * the middleware test-bypass.
  *
- * For specs that just need *some* auth artifact present, we additionally drop
- * an `idToken` into localStorage (the frontend's authFetch reads this).
+ * NextAuth v4 stores the session as a JWE in `next-auth.session-token`,
+ * encrypted with `NEXTAUTH_SECRET`. We produce the same value with
+ * `encode({ token, secret })`; the dev server decodes it with the same secret
+ * (so both must match — see playwright.config.ts webServer.env). The token
+ * claims mirror what the app's `jwt` callback emits and the `session` callback
+ * reads (email/name/picture/accessToken/idToken), so `useSession()` resolves
+ * to the test user and the middleware `!!token` check passes.
  */
 async function writeStorageState(): Promise<void> {
     await fs.mkdir(path.dirname(STORAGE_STATE_PATH), { recursive: true });
-    const idToken = `e2e.${base64UrlEncode(
-        JSON.stringify({
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sessionToken = await encode({
+        secret: NEXTAUTH_SECRET,
+        maxAge: 3600,
+        token: {
             email: TEST_USER_EMAIL,
             name: TEST_USER_NAME,
-            iat: Math.floor(Date.now() / 1000),
-            exp: Math.floor(Date.now() / 1000) + 3600,
-        }),
-    )}.${base64UrlEncode(crypto.randomBytes(16))}`;
+            picture: null,
+            accessToken: "e2e-access-token",
+            accessTokenExpires: (nowSec + 3600) * 1000,
+            idToken: "e2e-id-token",
+            calendarScopes: true,
+            iat: nowSec,
+            exp: nowSec + 3600,
+            jti: crypto.randomUUID(),
+        },
+    });
 
     const storageState = {
         cookies: [
             {
                 name: "next-auth.session-token",
-                value: "e2e-session-placeholder",
+                value: sessionToken,
                 domain: "localhost",
                 path: "/",
-                expires: Math.floor(Date.now() / 1000) + 3600,
+                expires: nowSec + 3600,
                 httpOnly: true,
                 secure: false,
                 sameSite: "Lax" as const,
@@ -108,10 +118,7 @@ async function writeStorageState(): Promise<void> {
         origins: [
             {
                 origin: "http://localhost:3118",
-                localStorage: [
-                    { name: "e2e-id-token", value: idToken },
-                    { name: "e2e-user-email", value: TEST_USER_EMAIL },
-                ],
+                localStorage: [{ name: "e2e-user-email", value: TEST_USER_EMAIL }],
             },
         ],
     };

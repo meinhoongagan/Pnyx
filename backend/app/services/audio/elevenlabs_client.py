@@ -252,25 +252,45 @@ class ElevenLabsTranscriptionClient:
                 return
 
             try:
-                import websockets
+                # xi-api-key must be sent as a WebSocket header, NOT a URL query
+                # param — ElevenLabs rejects URL-param auth with auth_error on the
+                # realtime endpoint even though it works fine for the REST API.
+                from websockets.asyncio.client import connect as ws_connect
 
                 params = {
                     "model_id": "scribe_v2_realtime",
-                    "xi-api-key": self.api_key,
                     "include_timestamps": "true",
                 }
                 if language and language != "auto":
                     params["language_code"] = language
                 url = f"{ELEVENLABS_WS_BASE}/v1/speech-to-text/realtime?{urlencode(params)}"
 
-                self._ws = await websockets.connect(
+                ws_conn = await ws_connect(
                     url,
+                    additional_headers={"xi-api-key": self.api_key},
                     ping_interval=20,
                     ping_timeout=10,
                     close_timeout=5,
                 )
+                self._ws = ws_conn
                 self._ws_connected = True
-                logger.info("ElevenLabs realtime WebSocket connected")
+
+                # Consume the session_started handshake so it doesn't pollute
+                # the transcript receive loop.
+                try:
+                    handshake = await asyncio.wait_for(ws_conn.recv(), timeout=5.0)
+                    hs = json.loads(handshake)
+                    if hs.get("message_type") == "session_started":
+                        logger.info(
+                            "ElevenLabs realtime WebSocket connected session_id=%s",
+                            hs.get("session_id"),
+                        )
+                    elif hs.get("message_type") in ("auth_error", "error"):
+                        raise RuntimeError(
+                            f"ElevenLabs realtime auth error: {hs.get('error') or hs}"
+                        )
+                except asyncio.TimeoutError:
+                    logger.warning("ElevenLabs realtime: no handshake within 5s, proceeding")
             except Exception as e:
                 self._ws_connected = False
                 self._ws = None

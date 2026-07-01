@@ -32,6 +32,7 @@ services:
 
   # Meeting Summarizer Python App (Windows/Linux)
   meeting-copilot-backend:
+    platform: linux/amd64  # Rosetta 2 on M1 Mac — enables TenVAD Linux x86_64 binary locally
     build:
       context: .
       dockerfile: Dockerfile.app
@@ -106,6 +107,7 @@ services:
         max-file: "3"
 
   celery-worker:
+    platform: linux/amd64  # Rosetta 2 on M1 Mac — enables TenVAD Linux x86_64 binary locally
     build:
       context: .
       dockerfile: Dockerfile.app
@@ -144,6 +146,7 @@ services:
       start_period: 15s
 
   celery-beat:
+    platform: linux/amd64  # Rosetta 2 on M1 Mac — enables TenVAD Linux x86_64 binary locally
     build:
       context: .
       dockerfile: Dockerfile.app
