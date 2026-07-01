@@ -588,39 +588,140 @@ function AccountSettings() {
 
 // ─── Feedback ────────────────────────────────────────────────────────────────
 
+const ADMIN_EMAILS = (import.meta.env.VITE_ADMIN_EMAILS ?? '').split(',').map((e: string) => e.trim()).filter(Boolean)
+
+interface FeedbackItem {
+  id: string
+  user_email: string
+  type: string
+  title: string
+  description: string
+  status: string
+  created_at: string
+}
+
 function FeedbackSettings() {
   const [text, setText] = useState('')
   const [sent, setSent] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const user = getStoredUser()
+  const isAdmin = user?.email && ADMIN_EMAILS.includes(user.email)
+
+  async function handleSend() {
+    if (!text.trim()) return
+    setSending(true)
+    setError(null)
+    try {
+      await api.post('/feedback/', { type: 'general', title: 'Feedback', description: text.trim() })
+      setSent(true)
+    } catch {
+      setError('Failed to send. Please try again.')
+    } finally {
+      setSending(false)
+    }
+  }
 
   return (
-    <div className="flex flex-col gap-4">
-      {sent ? (
-        <div className="flex items-center gap-2 text-[13.5px]" style={{ color: '#34c759' }}>
-          <CheckCircle2 size={16} />
-          Thanks for your feedback!
-        </div>
+    <div className="flex flex-col gap-6">
+      {/* Submit form */}
+      <div className="flex flex-col gap-4">
+        <p className="text-[13px] font-semibold uppercase tracking-widest" style={{ color: 'rgba(255,255,255,0.3)' }}>
+          Send Feedback
+        </p>
+        {sent ? (
+          <div className="flex items-center gap-2 text-[13.5px]" style={{ color: '#34c759' }}>
+            <CheckCircle2 size={16} />
+            Thanks for your feedback!
+          </div>
+        ) : (
+          <>
+            <p className="text-[13.5px] leading-relaxed" style={{ color: 'rgba(255,255,255,0.6)' }}>
+              Share what's working, what isn't, or feature requests.
+            </p>
+            {error && <p className="text-[12px]" style={{ color: '#ff453a' }}>{error}</p>}
+            <textarea
+              rows={5}
+              value={text}
+              onChange={e => setText(e.target.value)}
+              placeholder="Your feedback…"
+              className="w-full rounded-xl text-[13.5px] px-4 py-3 border-none outline-none resize-none leading-relaxed"
+              style={{ background: 'rgba(255,255,255,0.06)', color: '#fff' }}
+            />
+            <button
+              onClick={handleSend}
+              disabled={!text.trim() || sending}
+              className="self-start text-[13px] font-semibold px-5 py-2 rounded-full border-none cursor-pointer disabled:opacity-40"
+              style={{ background: 'linear-gradient(145deg,#7d6bff,#5b46e0)', color: '#fff' }}
+            >
+              {sending ? 'Sending…' : 'Send Feedback'}
+            </button>
+          </>
+        )}
+      </div>
+
+      {/* Admin inbox */}
+      {isAdmin && <AdminFeedbackInbox />}
+    </div>
+  )
+}
+
+function AdminFeedbackInbox() {
+  const [items, setItems] = useState<FeedbackItem[]>([])
+  const [loading, setLoading] = useState(true)
+
+  async function load() {
+    setLoading(true)
+    try {
+      const data = await api.get<FeedbackItem[]>('/feedback/')
+      setItems(data)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => { void load() }, [])
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between">
+        <p className="text-[13px] font-semibold uppercase tracking-widest" style={{ color: 'rgba(255,255,255,0.3)' }}>
+          All Feedback ({items.length})
+        </p>
+        <button
+          onClick={load}
+          className="flex items-center gap-1 text-[12px] border-none bg-transparent cursor-pointer hover:opacity-80"
+          style={{ color: 'rgba(255,255,255,0.4)' }}
+        >
+          <RefreshCw size={12} /> Refresh
+        </button>
+      </div>
+
+      {loading ? (
+        <p className="text-[13px]" style={{ color: 'rgba(255,255,255,0.3)' }}>Loading…</p>
+      ) : items.length === 0 ? (
+        <p className="text-[13px]" style={{ color: 'rgba(255,255,255,0.3)' }}>No feedback yet.</p>
       ) : (
-        <>
-          <p className="text-[13.5px] leading-relaxed" style={{ color: 'rgba(255,255,255,0.6)' }}>
-            Share what's working, what isn't, or feature requests.
-          </p>
-          <textarea
-            rows={5}
-            value={text}
-            onChange={e => setText(e.target.value)}
-            placeholder="Your feedback…"
-            className="w-full rounded-xl text-[13.5px] px-4 py-3 border-none outline-none resize-none leading-relaxed"
-            style={{ background: 'rgba(255,255,255,0.06)', color: '#fff' }}
-          />
-          <button
-            onClick={() => { if (text.trim()) setSent(true) }}
-            disabled={!text.trim()}
-            className="self-start text-[13px] font-semibold px-5 py-2 rounded-full border-none cursor-pointer disabled:opacity-40"
-            style={{ background: 'linear-gradient(145deg,#7d6bff,#5b46e0)', color: '#fff' }}
-          >
-            Send Feedback
-          </button>
-        </>
+        <div className="flex flex-col gap-2 max-h-[360px] overflow-y-auto pr-1">
+          {items.map(item => (
+            <div
+              key={item.id}
+              className="flex flex-col gap-1 rounded-xl px-4 py-3"
+              style={{ background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.06)' }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-medium" style={{ color: '#9d8eff' }}>{item.user_email}</span>
+                <span className="text-[11px]" style={{ color: 'rgba(255,255,255,0.25)' }}>
+                  {new Date(item.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                </span>
+              </div>
+              <p className="text-[13px] leading-relaxed m-0" style={{ color: 'rgba(255,255,255,0.75)', whiteSpace: 'pre-wrap' }}>
+                {item.description || item.title}
+              </p>
+            </div>
+          ))}
+        </div>
       )}
     </div>
   )
