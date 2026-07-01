@@ -2217,7 +2217,10 @@ async def save_transcript(
 
         # Persist user's verbatim notes (only if non-empty)
         if data.user_notes and data.user_notes.strip():
-            await db.update_meeting_user_notes(meeting_id, data.user_notes.strip())
+            try:
+                await db.update_meeting_user_notes(meeting_id, data.user_notes.strip())
+            except Exception as notes_err:
+                logger.warning(f"Could not save user_notes for {meeting_id}: {notes_err}")
 
         # CRITICAL FIX: Ensure audio folder matches meeting_id
         # The recorder might have stored files under session_id. We must rename it to meeting_id
@@ -2672,3 +2675,20 @@ async def get_meeting_decisions(
 
     results = await db.get_decisions_for_meeting(meeting_id=meeting_id)
     return {"meeting_id": meeting_id, "decisions": results, "count": len(results)}
+
+
+class UserNotesUpdateRequest(BaseModel):
+    notes: str
+
+
+@router.patch("/meetings/{meeting_id}/user-notes")
+async def update_user_notes(
+    meeting_id: str,
+    body: UserNotesUpdateRequest,
+    current_user=Depends(get_current_user),
+):
+    """Save or update the user's verbatim notes for a meeting."""
+    if not await rbac.can(current_user, "view", meeting_id):
+        raise HTTPException(status_code=403, detail="Access denied")
+    await db.update_meeting_user_notes(meeting_id, body.notes.strip())
+    return {"status": "ok"}
