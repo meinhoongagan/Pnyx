@@ -183,13 +183,6 @@ function LoginPage() {
     }
   }
 
-  function handleDevSignIn() {
-    const email = 'gagan@appointy.com'
-    const user: AuthUser = { email, name: 'Developer User', picture: '' }
-    saveAuth(`dev-token-${email}`, user)
-    navigate({ to: '/' })
-  }
-
   return (
     <div
       className="flex h-full items-center justify-center"
@@ -244,13 +237,6 @@ function LoginPage() {
               </div>
             )}
 
-            <button
-              onClick={handleDevSignIn}
-              className="flex items-center justify-center gap-2 px-6 py-2.5 rounded-full font-medium text-[13px] border cursor-pointer transition-colors w-full"
-              style={{ background: 'rgba(255,255,255,0.05)', borderColor: 'rgba(255,255,255,0.1)', color: 'rgba(255,255,255,0.8)' }}
-            >
-              Developer Bypass (Local)
-            </button>
           </div>
 
           <p className="text-[11.5px]" style={{ color: 'rgba(255,255,255,0.25)' }}>
