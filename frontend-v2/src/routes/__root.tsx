@@ -116,12 +116,12 @@ function AppShellInner() {
           <span>Pnyx {updateVersion} is available</span>
           <div className="flex items-center gap-3">
             <a
-              href="https://github.com/pnyx-app/pnyx-releases/releases/latest"
+              href="https://github.com/gagan-a11y/Pnyx-release/releases/latest"
               target="_blank"
               rel="noreferrer"
               onClick={async () => {
                 const { open } = await import('@tauri-apps/plugin-shell')
-                open('https://github.com/pnyx-app/pnyx-releases/releases/latest')
+                open('https://github.com/gagan-a11y/Pnyx-release/releases/latest')
               }}
               className="font-semibold cursor-pointer"
               style={{ color: '#a78bfa', textDecoration: 'none' }}
