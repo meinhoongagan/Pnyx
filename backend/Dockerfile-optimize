@@ -1,0 +1,80 @@
+# syntax=docker/dockerfile:1.7
+
+ARG PYTHON_VERSION=3.11.13
+
+FROM python:${PYTHON_VERSION}-slim-bookworm AS builder
+
+ARG TARGETARCH=amd64
+ARG FFMPEG_RELEASE=ffmpeg-release-amd64-static.tar.xz
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /build
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        curl \
+        libc++1 \
+        libpq-dev \
+        xz-utils \
+    && python -m venv "${VIRTUAL_ENV}" \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt ./requirements.txt
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --upgrade pip setuptools wheel \
+    && pip install -r requirements.txt
+
+RUN test "${TARGETARCH}" = "amd64" \
+    && curl -fsSL "https://johnvansickle.com/ffmpeg/releases/${FFMPEG_RELEASE}" -o /tmp/ffmpeg.tar.xz \
+    && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp \
+    && install -m 0755 /tmp/ffmpeg-*-amd64-static/ffmpeg /usr/local/bin/ffmpeg \
+    && install -m 0755 /tmp/ffmpeg-*-amd64-static/ffprobe /usr/local/bin/ffprobe \
+    && rm -rf /tmp/ffmpeg.tar.xz /tmp/ffmpeg-*-amd64-static
+
+
+FROM python:${PYTHON_VERSION}-slim-bookworm AS runtime
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        curl \
+        libc++1 \
+        libpq5 \
+        redis-server \
+        supervisor \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /opt/venv /opt/venv
+COPY --from=builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
+COPY --from=builder /usr/local/bin/ffprobe /usr/local/bin/ffprobe
+
+COPY supervisord.conf /etc/supervisor/conf.d/supervisord.conf
+COPY app/ ./
+
+RUN mkdir -p /app/data /app/logs /var/log/supervisor
+
+# No application values from .env are needed at build time.
+# Pass them at runtime in GKE instead of baking secrets into the image.
+
+EXPOSE 5167 6379
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:5167/health || exit 1
+
+CMD ["/usr/bin/supervisord", "-n", "-c", "/etc/supervisor/conf.d/supervisord.conf"]
