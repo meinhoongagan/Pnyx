@@ -1,7 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "enables the default permissions for the remote-loaded Pnyx app",
+  "description": "enables the default permissions for the Pnyx app (local bundle + dev server)",
+  "local": true,
   "windows": [
     "main"
   ],

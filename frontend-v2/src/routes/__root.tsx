@@ -39,6 +39,7 @@ function AppShellInner() {
   const [detectedMeeting, setDetectedMeeting] = useState<DetectedMeeting | null>(null)
   const [showQuitConfirm, setShowQuitConfirm] = useState(false)
   const [updateVersion, setUpdateVersion] = useState<string | null>(null)
+  const [notifDenied, setNotifDenied] = useState(false)
   const { startRecording, status } = useRecording()
 
   // Listen for tray "Quit" — show confirmation before actually exiting
@@ -63,13 +64,14 @@ function AppShellInner() {
     return () => { unlisten?.() }
   }, [])
 
-  // Request notification permission after app loads — more reliable than Rust-side
-  // call because the webview is fully initialised at this point.
+  // Request notification permission via native Rust command which calls
+  // UNUserNotificationCenter directly. The plugin JS API reads WKWebView's
+  // web-notification state (always "granted") and never touches macOS TCC.
   useEffect(() => {
     if (!isDesktop() || !authed) return
-    import('@tauri-apps/plugin-notification').then(async ({ isPermissionGranted, requestPermission }) => {
-      const granted = await isPermissionGranted()
-      if (!granted) await requestPermission()
+    import('@tauri-apps/api/core').then(async ({ invoke }) => {
+      const granted = await invoke<boolean>('request_notification_permission_native')
+      if (!granted) setNotifDenied(true)
     }).catch(() => {})
   }, [authed])
 
@@ -117,6 +119,51 @@ function AppShellInner() {
             navigate({ to: '/recording' })
           }}
         />
+      )}
+      {notifDenied && (
+        <div
+          className="fixed inset-0 z-[9999] flex items-center justify-center"
+          style={{ background: 'rgba(0,0,0,0.65)', backdropFilter: 'blur(6px)' }}
+        >
+          <div
+            className="rounded-2xl p-6 flex flex-col gap-4"
+            style={{
+              background: '#1c1c1e',
+              border: '1px solid rgba(255,255,255,0.1)',
+              boxShadow: '0 24px 64px rgba(0,0,0,0.6)',
+              maxWidth: 340,
+              width: '100%',
+              margin: '0 16px',
+            }}
+          >
+            <div className="flex flex-col gap-[6px]">
+              <h2 className="text-[16px] font-semibold m-0">Enable Notifications</h2>
+              <p className="text-[13px] m-0 leading-relaxed" style={{ color: 'rgba(255,255,255,0.5)' }}>
+                Pnyx needs notification permission to alert you before upcoming meetings. Open System Settings to enable it.
+              </p>
+            </div>
+            <div className="flex gap-3 justify-end">
+              <button
+                onClick={() => setNotifDenied(false)}
+                className="px-4 py-[9px] rounded-xl text-[13px] font-medium cursor-pointer border-none transition-all hover:brightness-110"
+                style={{ background: 'rgba(255,255,255,0.09)', color: 'rgba(255,255,255,0.75)' }}
+              >
+                Later
+              </button>
+              <button
+                onClick={async () => {
+                  const { invoke } = await import('@tauri-apps/api/core')
+                  await invoke('open_notification_settings')
+                  setNotifDenied(false)
+                }}
+                className="px-4 py-[9px] rounded-xl text-[13px] font-semibold cursor-pointer border-none transition-all hover:brightness-110"
+                style={{ background: 'rgba(251,146,60,0.18)', color: '#fb923c' }}
+              >
+                Open Settings
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {updateVersion && (
         <div

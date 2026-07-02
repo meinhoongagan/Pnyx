@@ -209,25 +209,46 @@ fn register_notification_category() {
   }
 }
 
-/// Request macOS notification permission at startup so Pnyx appears in
-/// System Settings → Notifications even before the first calendar notification fires.
+/// Request macOS notification permission directly via UNUserNotificationCenter.
+/// Returns true if granted, false if denied/undetermined.
+/// Called from JS on startup — bypasses WKWebView's web-notification state which
+/// always reports "granted" and never touches the real macOS TCC permission.
+#[tauri::command]
 #[cfg(target_os = "macos")]
-fn request_notification_permission() {
+fn request_notification_permission_native() -> bool {
   use block2::RcBlock;
   use objc2::runtime::Bool;
   use objc2_foundation::NSError;
   use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+  use std::sync::mpsc;
+
+  let (tx, rx) = mpsc::channel::<bool>();
 
   unsafe {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     let options = UNAuthorizationOptions::Alert
       | UNAuthorizationOptions::Sound
       | UNAuthorizationOptions::Badge;
-    let block = RcBlock::new(move |_granted: Bool, _error: *mut NSError| {
-      log::info!("[notif] notification permission response received");
+
+    let block = RcBlock::new(move |granted: Bool, _error: *mut NSError| {
+      let _ = tx.send(granted.as_bool());
     });
     center.requestAuthorizationWithOptions_completionHandler(options, &block);
   }
+
+  let granted = rx.recv().unwrap_or(false);
+  log::info!("[notif] request_notification_permission_native: granted={}", granted);
+  granted
+}
+
+/// Open the Notifications section of System Settings so the user can enable Pnyx notifications.
+#[tauri::command]
+#[cfg(target_os = "macos")]
+fn open_notification_settings() {
+  use std::process::Command;
+  let _ = Command::new("open")
+    .arg("x-apple.systempreferences:com.apple.preference.notifications")
+    .spawn();
 }
 
 /// Called from JS every time _cachedEvents is updated (after syncCalendarEvents).
@@ -608,6 +629,10 @@ pub fn run() {
       hide_overlay,
       overlay_action,
       store_upcoming_events,
+      #[cfg(target_os = "macos")]
+      request_notification_permission_native,
+      #[cfg(target_os = "macos")]
+      open_notification_settings,
       #[cfg(target_os = "macos")]
       calendar_monitor::calendar_access_status,
       #[cfg(target_os = "macos")]
