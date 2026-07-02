@@ -63,6 +63,16 @@ function AppShellInner() {
     return () => { unlisten?.() }
   }, [])
 
+  // Request notification permission after app loads — more reliable than Rust-side
+  // call because the webview is fully initialised at this point.
+  useEffect(() => {
+    if (!isDesktop() || !authed) return
+    import('@tauri-apps/plugin-notification').then(async ({ isPermissionGranted, requestPermission }) => {
+      const granted = await isPermissionGranted()
+      if (!granted) await requestPermission()
+    }).catch(() => {})
+  }, [authed])
+
   useEffect(() => {
     if (!authed) {
       navigate({ to: '/login' })

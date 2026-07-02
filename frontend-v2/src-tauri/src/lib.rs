@@ -494,10 +494,8 @@ pub fn run() {
       #[cfg(target_os = "macos")]
       register_notification_category();
 
-      // Request notification permission up-front so Pnyx appears in System Settings →
-      // Notifications on first launch, even if no calendar notification has fired yet.
-      #[cfg(target_os = "macos")]
-      request_notification_permission();
+      // Note: notification permission is requested from JS (plugin-notification) after
+      // the webview loads — more reliable than calling UNUserNotificationCenter here.
 
       // Check for app updates in the background. Emits "update-available" to the
       // frontend with the new version string if an update is found.
