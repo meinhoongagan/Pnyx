@@ -226,6 +226,11 @@ fn setup_notification_delegate() {
         will_present as extern "C" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject),
       );
 
+      // Declare protocol conformance so UNUserNotificationCenter recognizes the class.
+      if let Some(proto) = objc2::runtime::AnyProtocol::get(c"UNUserNotificationCenterDelegate") {
+        decl.add_protocol(proto);
+      }
+
       decl.register() as *const _
     };
 
@@ -235,6 +240,59 @@ fn setup_notification_delegate() {
     let _: () = msg_send![&*center, setDelegate: delegate];
     log::info!("[notif] notification delegate set (foreground banners enabled)");
   }
+}
+
+/// Fire a calendar notification directly via UNUserNotificationCenter on the main thread.
+/// This bypasses tauri-plugin-notification, which sets its own delegate lazily (on first
+/// notification send), overwriting our foreground-banner delegate. By going directly to
+/// UNUserNotificationCenter our delegate remains active.
+#[cfg(target_os = "macos")]
+fn fire_notification_native(app: &tauri::AppHandle, title: String, body: String) {
+  use objc2::runtime::AnyObject;
+  use objc2::msg_send;
+  use objc2_foundation::NSString;
+  use objc2_user_notifications::UNUserNotificationCenter;
+
+  let _ = app.run_on_main_thread(move || unsafe {
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+
+    // UNMutableNotificationContent via runtime (no extra feature flag needed).
+    let content_cls = objc2::runtime::AnyClass::get(c"UNMutableNotificationContent")
+      .expect("UNMutableNotificationContent");
+    let content: *mut AnyObject = msg_send![content_cls, new];
+    let title_ns = NSString::from_str(&title);
+    let body_ns  = NSString::from_str(&body);
+    let cat_ns   = NSString::from_str("MEETING");
+    let _: () = msg_send![content, setTitle: &*title_ns];
+    let _: () = msg_send![content, setBody:  &*body_ns];
+    let _: () = msg_send![content, setCategoryIdentifier: &*cat_ns];
+
+    let sound_cls = objc2::runtime::AnyClass::get(c"UNNotificationSound")
+      .expect("UNNotificationSound");
+    let sound: *mut AnyObject = msg_send![sound_cls, defaultSound];
+    let _: () = msg_send![content, setSound: sound];
+
+    // Unique request ID from NSUUID.
+    let uuid_cls = objc2::runtime::AnyClass::get(c"NSUUID").expect("NSUUID");
+    let uuid_obj: *mut AnyObject = msg_send![uuid_cls, new];
+    let uuid_str: *mut AnyObject = msg_send![uuid_obj, UUIDString];
+
+    let req_cls = objc2::runtime::AnyClass::get(c"UNNotificationRequest")
+      .expect("UNNotificationRequest");
+    let null_trigger: *mut AnyObject = std::ptr::null_mut();
+    let request: *mut AnyObject = msg_send![
+      req_cls,
+      requestWithIdentifier: uuid_str
+      content: content
+      trigger: null_trigger
+    ];
+
+    // Nil completion handler — we don't need the add-result callback.
+    let null_cb: *mut AnyObject = std::ptr::null_mut();
+    let _: () = msg_send![&*center, addNotificationRequest: request withCompletionHandler: null_cb];
+
+    log::info!("[notif] fire_notification_native: dispatched to UNUserNotificationCenter");
+  });
 }
 
 /// Register the "MEETING" notification category with a "Take Notes" action button
@@ -720,13 +778,10 @@ pub fn run() {
                       log::info!("[notif] firing notification: {:?}", title_str);
                       // Store title so we can start recording when user taps notification.
                       if let Ok(mut p) = pending_notif_title().lock() { *p = Some(ev.meeting_title.clone()); }
-                      let result = handle.notification()
-                        .builder()
-                        .title(&title_str)
-                        .body(&body)
-                        .sound("default")
-                        .show();
-                      log::info!("[notif] notification result: {:?}", result.is_ok());
+                      // Fire directly via UNUserNotificationCenter so our foreground delegate
+                      // (set in setup) is never replaced by tauri-plugin-notification's delegate.
+                      #[cfg(target_os = "macos")]
+                      fire_notification_native(&handle, title_str, body.clone());
                       // Tell JS which meeting title was notified (onAction / focus handler).
                       handle.emit("calendar://meeting-starting", &ev.meeting_title).ok();
                     }
