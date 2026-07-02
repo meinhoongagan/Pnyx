@@ -70,15 +70,17 @@ function AppShellInner() {
     }).catch(() => {})
   }, [authed])
 
-  // Check notification permission on startup. Only request (shows macOS dialog) when
-  // status is not_determined. Show our popup when denied. Do nothing when authorized.
+  // Check notification permission via native Rust commands (NOT the Tauri plugin —
+  // plugin's isPermissionGranted() reads window.Notification.permission from WKWebView
+  // which is always 'granted', never touching macOS TCC).
+  // async Rust commands use tokio oneshot channels so the ObjC completion handler
+  // (fires on macOS main thread) can run while the tokio task yields — no deadlock.
   useEffect(() => {
     if (!isDesktop() || !authed) return
     import('@tauri-apps/api/core').then(async ({ invoke }) => {
       const status = await invoke<string>('check_notification_permission_native')
       if (status === 'authorized') return
-      if (status === 'denied') { setNotifDenied(true); return }
-      // not_determined → show the macOS system dialog
+      // not_determined → show macOS dialog; denied → silent no-op, returns false
       const granted = await invoke<boolean>('request_notification_permission_native')
       if (!granted) setNotifDenied(true)
     }).catch(() => {})

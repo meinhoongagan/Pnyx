@@ -170,6 +170,73 @@ fn pending_notif_title() -> &'static Mutex<Option<String>> {
   PENDING_NOTIF_TITLE.get_or_init(|| Mutex::new(None))
 }
 
+/// Set a UNUserNotificationCenterDelegate that presents notifications even when
+/// the app is in the foreground (banner + sound + badge).
+/// Without this, macOS silently drops banners for foreground apps.
+#[cfg(target_os = "macos")]
+fn setup_notification_delegate() {
+  use objc2::runtime::AnyObject;
+  use objc2::{class, msg_send, sel};
+  use objc2_user_notifications::{UNNotificationPresentationOptions, UNUserNotificationCenter};
+
+  unsafe {
+    // Declare a minimal delegate class at runtime if not already declared.
+    let cls_name = c"PnyxNotifDelegate";
+    let existing = objc2::runtime::AnyClass::get(cls_name);
+    let cls = if let Some(c) = existing {
+      c as *const _
+    } else {
+      let ns_object = class!(NSObject);
+      let mut decl = objc2::runtime::ClassBuilder::new(cls_name, &*ns_object)
+        .expect("PnyxNotifDelegate already declared");
+
+      // userNotificationCenter:willPresentNotification:withCompletionHandler:
+      // Show banner + sound even while app is foregrounded.
+      extern "C" fn will_present(
+        _self: *mut AnyObject,
+        _cmd: objc2::runtime::Sel,
+        _center: *mut AnyObject,
+        _notification: *mut AnyObject,
+        handler: *mut AnyObject,
+      ) {
+        log::info!("[notif] will_present delegate called — invoking completion handler");
+        unsafe {
+          use objc2_user_notifications::UNNotificationPresentationOptions;
+          let opts = (UNNotificationPresentationOptions::Banner.0
+            | UNNotificationPresentationOptions::Sound.0
+            | UNNotificationPresentationOptions::Badge.0) as u64;
+          // ObjC blocks are structs: [isa, flags, reserved, invoke_fn, ...].
+          // Call the invoke function directly rather than via msg_send.
+          #[repr(C)]
+          struct ObjcBlock {
+            _isa: *const (),
+            _flags: i32,
+            _reserved: i32,
+            invoke: unsafe extern "C" fn(*mut ObjcBlock, u64),
+          }
+          let block_ptr = handler as *mut ObjcBlock;
+          if !block_ptr.is_null() {
+            ((*block_ptr).invoke)(block_ptr, opts);
+          }
+        }
+      }
+
+      decl.add_method(
+        sel!(userNotificationCenter:willPresentNotification:withCompletionHandler:),
+        will_present as extern "C" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject),
+      );
+
+      decl.register() as *const _
+    };
+
+    // Allocate and init the delegate, then assign it.
+    let delegate: *mut AnyObject = msg_send![cls, new];
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    let _: () = msg_send![&*center, setDelegate: delegate];
+    log::info!("[notif] notification delegate set (foreground banners enabled)");
+  }
+}
+
 /// Register the "MEETING" notification category with a "Take Notes" action button
 /// directly via UNUserNotificationCenter at app startup. This is more reliable than
 /// waiting for JS to call registerActionTypes, and persists across app launches.
@@ -209,64 +276,94 @@ fn register_notification_category() {
   }
 }
 
-/// Check the current macOS notification permission status WITHOUT showing any dialog.
+/// Check macOS notification permission WITHOUT showing a dialog.
 /// Returns "authorized", "denied", or "not_determined".
+///
+/// UNUserNotificationCenter must be called from the main thread — calling from a
+/// tokio worker thread causes the completion handler to never fire, hanging rx.await.
+/// We dispatch the ObjC work via run_on_main_thread so the macOS run loop can
+/// process the async completion before we await the result on the tokio side.
 #[tauri::command]
 #[cfg(target_os = "macos")]
-fn check_notification_permission_native() -> String {
+async fn check_notification_permission_native(app: tauri::AppHandle) -> String {
   use block2::RcBlock;
   use objc2_user_notifications::{UNAuthorizationStatus, UNNotificationSettings, UNUserNotificationCenter};
   use std::ptr::NonNull;
-  use std::sync::mpsc;
+  use std::sync::Mutex;
 
-  let (tx, rx) = mpsc::channel::<String>();
+  let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+  let tx = Mutex::new(Some(tx));
 
-  unsafe {
-    let center = UNUserNotificationCenter::currentNotificationCenter();
-    let block = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
-      let status = settings.as_ref().authorizationStatus();
-      let s = match status {
-        UNAuthorizationStatus::Authorized => "authorized",
-        UNAuthorizationStatus::Denied => "denied",
-        _ => "not_determined",
-      };
-      let _ = tx.send(s.to_string());
-    });
-    center.getNotificationSettingsWithCompletionHandler(&block);
-  }
+  log::info!("[notif] check_notification_permission_native: dispatching to main thread");
 
-  let result = rx.recv().unwrap_or_else(|_| "not_determined".to_string());
-  log::info!("[notif] check_notification_permission_native: {}", result);
+  // Schedule ObjC call on main thread; rx.await suspends the tokio task so the
+  // main thread is free to execute the closure AND the completion handler that fires next.
+  app.run_on_main_thread(move || {
+    unsafe {
+      let center = UNUserNotificationCenter::currentNotificationCenter();
+      let block = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+        let status = settings.as_ref().authorizationStatus();
+        let s = match status {
+          UNAuthorizationStatus::Authorized | UNAuthorizationStatus::Provisional => "authorized",
+          UNAuthorizationStatus::Denied => "denied",
+          _ => "not_determined",
+        };
+        log::info!("[notif] check_notification_permission_native: completion handler status={}", s);
+        if let Ok(mut g) = tx.lock() {
+          if let Some(sender) = g.take() { let _ = sender.send(s.to_string()); }
+        }
+      });
+      center.getNotificationSettingsWithCompletionHandler(&block);
+      log::info!("[notif] check_notification_permission_native: getNotificationSettings dispatched");
+    }
+  }).ok();
+
+  let result = rx.await.unwrap_or_else(|_| {
+    log::warn!("[notif] check_notification_permission_native: channel closed before completion");
+    "not_determined".to_string()
+  });
+  log::info!("[notif] check_notification_permission_native: result={}", result);
   result
 }
 
-/// Request macOS notification permission via UNUserNotificationCenter.
-/// Only call this when check_notification_permission_native() returns "not_determined".
-/// Returns true if the user grants permission, false if denied.
+/// Request macOS notification permission (shows system dialog on first call).
+/// Returns true if granted.
+///
+/// Same main-thread dispatch pattern as check_notification_permission_native.
 #[tauri::command]
 #[cfg(target_os = "macos")]
-fn request_notification_permission_native() -> bool {
+async fn request_notification_permission_native(app: tauri::AppHandle) -> bool {
   use block2::RcBlock;
   use objc2::runtime::Bool;
   use objc2_foundation::NSError;
   use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
-  use std::sync::mpsc;
+  use std::sync::Mutex;
 
-  let (tx, rx) = mpsc::channel::<bool>();
+  let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+  let tx = Mutex::new(Some(tx));
 
-  unsafe {
-    let center = UNUserNotificationCenter::currentNotificationCenter();
-    let options = UNAuthorizationOptions::Alert
-      | UNAuthorizationOptions::Sound
-      | UNAuthorizationOptions::Badge;
+  log::info!("[notif] request_notification_permission_native: dispatching to main thread");
 
-    let block = RcBlock::new(move |granted: Bool, _error: *mut NSError| {
-      let _ = tx.send(granted.as_bool());
-    });
-    center.requestAuthorizationWithOptions_completionHandler(options, &block);
-  }
+  app.run_on_main_thread(move || {
+    unsafe {
+      let center = UNUserNotificationCenter::currentNotificationCenter();
+      let options = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound | UNAuthorizationOptions::Badge;
+      let block = RcBlock::new(move |granted: Bool, _error: *mut NSError| {
+        let g = granted.as_bool();
+        log::info!("[notif] request_notification_permission_native: completion handler granted={}", g);
+        if let Ok(mut guard) = tx.lock() {
+          if let Some(sender) = guard.take() { let _ = sender.send(g); }
+        }
+      });
+      center.requestAuthorizationWithOptions_completionHandler(options, &block);
+      log::info!("[notif] request_notification_permission_native: requestAuthorization dispatched");
+    }
+  }).ok();
 
-  let granted = rx.recv().unwrap_or(false);
+  let granted = rx.await.unwrap_or_else(|_| {
+    log::warn!("[notif] request_notification_permission_native: channel closed before completion");
+    false
+  });
   log::info!("[notif] request_notification_permission_native: granted={}", granted);
   granted
 }
@@ -277,13 +374,14 @@ fn relaunch_app(app: tauri::AppHandle) {
   app.restart();
 }
 
-/// Open the Notifications section of System Settings so the user can enable Pnyx notifications.
+/// Open System Settings directly to Pnyx's notification settings row.
+/// Appending the bundle ID to the URL lands on the app's own entry on macOS 13+.
 #[tauri::command]
 #[cfg(target_os = "macos")]
 fn open_notification_settings() {
   use std::process::Command;
   let _ = Command::new("open")
-    .arg("x-apple.systempreferences:com.apple.preference.notifications")
+    .arg("x-apple.systempreferences:com.apple.preference.notifications?com.appointy.pnyx")
     .spawn();
 }
 
@@ -469,10 +567,20 @@ fn start_oauth_listener(app: tauri::AppHandle) -> Result<u16, String> {
 
 #[tauri::command]
 fn open_main_window(app: tauri::AppHandle) -> Result<(), String> {
-  // Switch back to regular before showing so the Dock icon reappears.
-  // run_on_main_thread queues before w.show() (both go to the same event loop).
   #[cfg(target_os = "macos")]
-  app.run_on_main_thread(|| set_activation_policy(false)).ok();
+  app.run_on_main_thread(|| {
+    set_activation_policy(false);
+    use objc2::class;
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    unsafe {
+      let cls = class!(NSApplication);
+      let ns_app: *mut AnyObject = msg_send![cls, sharedApplication];
+      if !ns_app.is_null() {
+        let _: () = msg_send![ns_app, activateIgnoringOtherApps: true];
+      }
+    }
+  }).ok();
   if let Some(w) = app.get_webview_window("main") {
     w.show().map_err(|e| e.to_string())?;
     w.set_focus().map_err(|e| e.to_string())?;
@@ -551,6 +659,10 @@ pub fn run() {
       #[cfg(target_os = "macos")]
       register_notification_category();
 
+      // Set delegate so notifications appear as banners even when the app window is open.
+      #[cfg(target_os = "macos")]
+      setup_notification_delegate();
+
       // Note: notification permission is requested from JS after the webview loads.
       // Update check is also done from JS (plugin-updater) so the Update object
       // is available in JS for in-app download and install without a second request.
@@ -612,6 +724,7 @@ pub fn run() {
                         .builder()
                         .title(&title_str)
                         .body(&body)
+                        .sound("default")
                         .show();
                       log::info!("[notif] notification result: {:?}", result.is_ok());
                       // Tell JS which meeting title was notified (onAction / focus handler).
@@ -715,19 +828,51 @@ pub fn run() {
     })
     .build(tauri::generate_context!())
     .expect("error building tauri application")
-    .run(|_app, event| {
-      if let tauri::RunEvent::ExitRequested { api, .. } = event {
+    .run(|app, event| match event {
+      tauri::RunEvent::ExitRequested { api, .. } => {
         // Allow exit if the user confirmed via the tray Quit dialog.
         if QUIT_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst) {
           return;
         }
         // Otherwise hide to tray instead of quitting.
         api.prevent_exit();
-        if let Some(w) = _app.get_webview_window("main") {
+        if let Some(w) = app.get_webview_window("main") {
           w.hide().ok();
         }
         #[cfg(target_os = "macos")]
         set_activation_policy(true);
       }
+      // macOS: user double-clicked the app icon while it's already running in background.
+      // Always show and focus the main window — hidden windows report has_visible_windows=true
+      // on some macOS versions so we skip that check entirely.
+      // macOS: user double-clicked the app icon while it's already running in background.
+      // Switch to regular policy (restores Dock icon), activate the app, then show window.
+      tauri::RunEvent::Reopen { .. } => {
+        log::info!("[reopen] RunEvent::Reopen — showing main window");
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+          #[cfg(target_os = "macos")]
+          {
+            set_activation_policy(false);
+            // Bring app to foreground — needed after switching from accessory policy
+            use objc2::class;
+            use objc2::msg_send;
+            use objc2::runtime::AnyObject;
+            unsafe {
+              let cls = class!(NSApplication);
+              let ns_app: *mut AnyObject = msg_send![cls, sharedApplication];
+              if !ns_app.is_null() {
+                let _: () = msg_send![ns_app, activateIgnoringOtherApps: true];
+              }
+            }
+          }
+          if let Some(w) = handle.get_webview_window("main") {
+            w.show().ok();
+            w.set_focus().ok();
+          }
+          log::info!("[reopen] main window shown and focused");
+        }).ok();
+      }
+      _ => {}
     });
 }

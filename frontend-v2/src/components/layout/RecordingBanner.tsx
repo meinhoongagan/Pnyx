@@ -62,8 +62,8 @@ export function RecordingBanner() {
   }
 
   async function handleStop() {
-    const mid = await stopRecording()
-    if (mid) navigate({ to: '/meeting/$meetingId', params: { meetingId: mid } })
+    const { meetingId: mid, hasSomethingToSave } = await stopRecording()
+    if (mid && hasSomethingToSave) navigate({ to: '/meeting/$meetingId', params: { meetingId: mid } })
     else navigate({ to: '/' })
   }
 

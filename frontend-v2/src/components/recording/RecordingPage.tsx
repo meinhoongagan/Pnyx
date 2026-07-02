@@ -55,8 +55,8 @@ export function RecordingPage() {
   }, [transcript, transcriptCollapsed])
 
   async function handleStop() {
-    const mid = await stopRecording(scratchpad || undefined)
-    if (mid) {
+    const { meetingId: mid, hasSomethingToSave } = await stopRecording(scratchpad || undefined)
+    if (mid && hasSomethingToSave) {
       sessionStorage.setItem(`pnyx:justRecorded:${mid}`, '1')
       navigate({ to: '/meeting/$meetingId', params: { meetingId: mid } })
     } else {

@@ -45,7 +45,7 @@ interface RecordingContextValue {
   insights: InsightCard[]
   error: string | null
   startRecording: (title?: string) => Promise<void>
-  stopRecording: (userNotes?: string) => Promise<string | null>
+  stopRecording: (userNotes?: string) => Promise<{ meetingId: string | null; hasSomethingToSave: boolean }>
   pauseRecording: () => Promise<void>
   resumeRecording: () => Promise<void>
   updateTitle: (title: string) => void
@@ -228,13 +228,14 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     }
   }, [status])
 
-  const stopRecording = useCallback(async (userNotes?: string): Promise<string | null> => {
+  const stopRecording = useCallback(async (userNotes?: string): Promise<{ meetingId: string | null; hasSomethingToSave: boolean }> => {
     const mid = meetingIdRef.current
     const client = clientRef.current
-    if (!client) return mid
+    if (!client) return { meetingId: mid, hasSomethingToSave: false }
 
     // Snapshot before clearing so background task has the data
     const snap = transcriptRef.current.filter(l => !l.partial && l.text.trim())
+    const hasSomethingToSave = snap.length > 0 || !!userNotes?.trim()
     // Capture title now — ref is reset to 'Live Meeting' below before the background task runs
     const savedTitle = meetingTitleRef.current || 'Live Meeting'
 
@@ -251,7 +252,7 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     ;(async () => {
       try {
         await client.stop()
-        if (mid && (snap.length > 0 || userNotes?.trim())) {
+        if (mid && hasSomethingToSave) {
           // Save transcript segments (may be empty) and any user notes
           await api.post('/save-transcript', {
             meeting_id: mid,
@@ -268,7 +269,7 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
             ...(userNotes?.trim() ? { user_notes: userNotes.trim() } : {}),
           })
         } else if (mid) {
-          // No transcript and no notes — delete the empty meeting so it doesn't clutter the sidebar
+          // No transcript and no notes — delete the empty meeting immediately
           await api.post('/delete-meeting', { meeting_id: mid }).catch(() => {})
         }
       } catch (e) {
@@ -286,7 +287,7 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     setInsights([])
     setError(null)
 
-    return mid
+    return { meetingId: mid, hasSomethingToSave }
   }, [])
 
   // Re-send state when overlay window signals it's ready (handles race on first show)
