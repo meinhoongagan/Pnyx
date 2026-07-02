@@ -1,5 +1,5 @@
 import { createRootRoute, Outlet, useNavigate, useRouterState } from '@tanstack/react-router'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Sidebar } from '@/components/sidebar/Sidebar'
 import { isAuthenticated } from '@/lib/auth'
 import { SettingsProvider, useSettings } from '@/contexts/SettingsContext'
@@ -38,9 +38,14 @@ function AppShellInner() {
   const authed = isAuthenticated()
   const [detectedMeeting, setDetectedMeeting] = useState<DetectedMeeting | null>(null)
   const [showQuitConfirm, setShowQuitConfirm] = useState(false)
-  const [updateVersion, setUpdateVersion] = useState<string | null>(null)
   const [notifDenied, setNotifDenied] = useState(false)
   const { startRecording, status } = useRecording()
+
+  // Update state
+  const [updateVersion, setUpdateVersion] = useState<string | null>(null)
+  const [updating, setUpdating] = useState(false)
+  const [updateProgress, setUpdateProgress] = useState(0) // 0–100
+  const updateRef = useRef<{ downloadAndInstall: (cb: (e: { event: string; data: { contentLength?: number; chunkLength?: number } }) => void) => Promise<void> } | null>(null)
 
   // Listen for tray "Quit" — show confirmation before actually exiting
   useEffect(() => {
@@ -53,23 +58,27 @@ function AppShellInner() {
     return () => { unlisten?.() }
   }, [])
 
-  // Listen for update-available from the Rust updater check
+  // Check for updates via JS plugin so we keep the Update object for in-app install
   useEffect(() => {
-    if (!isDesktop()) return
-    let unlisten: (() => void) | undefined
-    import('@tauri-apps/api/event').then(({ listen }) => {
-      listen<string>('update-available', (e) => setUpdateVersion(e.payload))
-        .then(fn => { unlisten = fn })
-    })
-    return () => { unlisten?.() }
-  }, [])
+    if (!isDesktop() || !authed) return
+    import('@tauri-apps/plugin-updater').then(async ({ check }) => {
+      const update = await check()
+      if (update) {
+        updateRef.current = update as typeof updateRef.current
+        setUpdateVersion(update.version)
+      }
+    }).catch(() => {})
+  }, [authed])
 
-  // Request notification permission via native Rust command which calls
-  // UNUserNotificationCenter directly. The plugin JS API reads WKWebView's
-  // web-notification state (always "granted") and never touches macOS TCC.
+  // Check notification permission on startup. Only request (shows macOS dialog) when
+  // status is not_determined. Show our popup when denied. Do nothing when authorized.
   useEffect(() => {
     if (!isDesktop() || !authed) return
     import('@tauri-apps/api/core').then(async ({ invoke }) => {
+      const status = await invoke<string>('check_notification_permission_native')
+      if (status === 'authorized') return
+      if (status === 'denied') { setNotifDenied(true); return }
+      // not_determined → show the macOS system dialog
       const granted = await invoke<boolean>('request_notification_permission_native')
       if (!granted) setNotifDenied(true)
     }).catch(() => {})
@@ -110,6 +119,32 @@ function AppShellInner() {
 
   if (!authed) return null
 
+  const handleInstallUpdate = async () => {
+    if (!updateRef.current) return
+    setUpdating(true)
+    setUpdateProgress(0)
+    let downloaded = 0
+    let total = 0
+    try {
+      await updateRef.current.downloadAndInstall((event) => {
+        if (event.event === 'Started') {
+          total = event.data.contentLength ?? 0
+        } else if (event.event === 'Progress') {
+          downloaded += event.data.chunkLength ?? 0
+          if (total > 0) setUpdateProgress(Math.round((downloaded / total) * 100))
+        } else if (event.event === 'Finished') {
+          setUpdateProgress(100)
+        }
+      })
+      // Relaunch after install
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('relaunch_app')
+    } catch {
+      setUpdating(false)
+      setUpdateProgress(0)
+    }
+  }
+
   return (
     <div className="flex flex-col h-full w-full overflow-hidden" style={{ background: '#0f0f0f' }}>
       {detectedMeeting && (
@@ -120,6 +155,8 @@ function AppShellInner() {
           }}
         />
       )}
+
+      {/* Notification permission modal */}
       {notifDenied && (
         <div
           className="fixed inset-0 z-[9999] flex items-center justify-center"
@@ -165,36 +202,75 @@ function AppShellInner() {
           </div>
         </div>
       )}
+
+      {/* In-app update modal */}
       {updateVersion && (
         <div
-          className="flex items-center justify-between px-4 py-2 text-[13px]"
-          style={{ background: '#2a1f6e', borderBottom: '1px solid rgba(99,82,237,0.3)', color: '#e8e4ff' }}
+          className="fixed inset-0 z-[9998] flex items-center justify-center"
+          style={{ background: 'rgba(0,0,0,0.65)', backdropFilter: 'blur(6px)' }}
         >
-          <span>Pnyx {updateVersion} is available</span>
-          <div className="flex items-center gap-3">
-            <a
-              href="https://github.com/gagan-a11y/Pnyx-release/releases/latest"
-              target="_blank"
-              rel="noreferrer"
-              onClick={async () => {
-                const { open } = await import('@tauri-apps/plugin-shell')
-                open('https://github.com/gagan-a11y/Pnyx-release/releases/latest')
-              }}
-              className="font-semibold cursor-pointer"
-              style={{ color: '#a78bfa', textDecoration: 'none' }}
-            >
-              Download
-            </a>
-            <button
-              onClick={() => setUpdateVersion(null)}
-              className="border-none bg-transparent cursor-pointer text-[16px] leading-none"
-              style={{ color: 'rgba(255,255,255,0.35)', padding: 0 }}
-            >
-              ×
-            </button>
+          <div
+            className="rounded-2xl p-6 flex flex-col gap-4"
+            style={{
+              background: '#1c1c1e',
+              border: '1px solid rgba(255,255,255,0.1)',
+              boxShadow: '0 24px 64px rgba(0,0,0,0.6)',
+              maxWidth: 340,
+              width: '100%',
+              margin: '0 16px',
+            }}
+          >
+            <div className="flex flex-col gap-[6px]">
+              <h2 className="text-[16px] font-semibold m-0">Update Available</h2>
+              <p className="text-[13px] m-0 leading-relaxed" style={{ color: 'rgba(255,255,255,0.5)' }}>
+                Pnyx {updateVersion} is ready to install. The app will restart automatically after updating.
+              </p>
+            </div>
+
+            {updating && (
+              <div className="flex flex-col gap-2">
+                <div
+                  className="rounded-full overflow-hidden"
+                  style={{ height: 4, background: 'rgba(255,255,255,0.1)' }}
+                >
+                  <div
+                    className="h-full rounded-full transition-all duration-300"
+                    style={{ width: `${updateProgress}%`, background: '#a78bfa' }}
+                  />
+                </div>
+                <span className="text-[12px]" style={{ color: 'rgba(255,255,255,0.35)' }}>
+                  {updateProgress < 100 ? `Downloading… ${updateProgress}%` : 'Installing…'}
+                </span>
+              </div>
+            )}
+
+            <div className="flex gap-3 justify-end">
+              {!updating && (
+                <button
+                  onClick={() => setUpdateVersion(null)}
+                  className="px-4 py-[9px] rounded-xl text-[13px] font-medium cursor-pointer border-none transition-all hover:brightness-110"
+                  style={{ background: 'rgba(255,255,255,0.09)', color: 'rgba(255,255,255,0.75)' }}
+                >
+                  Later
+                </button>
+              )}
+              <button
+                onClick={handleInstallUpdate}
+                disabled={updating}
+                className="px-4 py-[9px] rounded-xl text-[13px] font-semibold border-none transition-all"
+                style={{
+                  background: updating ? 'rgba(167,139,250,0.1)' : 'rgba(167,139,250,0.18)',
+                  color: updating ? 'rgba(167,139,250,0.4)' : '#a78bfa',
+                  cursor: updating ? 'default' : 'pointer',
+                }}
+              >
+                {updating ? 'Updating…' : 'Update Now'}
+              </button>
+            </div>
           </div>
         </div>
       )}
+
       <RecordingBanner />
       <div className="flex flex-1 min-h-0 overflow-hidden">
         <Sidebar />

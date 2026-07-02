@@ -209,10 +209,40 @@ fn register_notification_category() {
   }
 }
 
-/// Request macOS notification permission directly via UNUserNotificationCenter.
-/// Returns true if granted, false if denied/undetermined.
-/// Called from JS on startup — bypasses WKWebView's web-notification state which
-/// always reports "granted" and never touches the real macOS TCC permission.
+/// Check the current macOS notification permission status WITHOUT showing any dialog.
+/// Returns "authorized", "denied", or "not_determined".
+#[tauri::command]
+#[cfg(target_os = "macos")]
+fn check_notification_permission_native() -> String {
+  use block2::RcBlock;
+  use objc2_user_notifications::{UNAuthorizationStatus, UNNotificationSettings, UNUserNotificationCenter};
+  use std::ptr::NonNull;
+  use std::sync::mpsc;
+
+  let (tx, rx) = mpsc::channel::<String>();
+
+  unsafe {
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    let block = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+      let status = settings.as_ref().authorizationStatus();
+      let s = match status {
+        UNAuthorizationStatus::Authorized => "authorized",
+        UNAuthorizationStatus::Denied => "denied",
+        _ => "not_determined",
+      };
+      let _ = tx.send(s.to_string());
+    });
+    center.getNotificationSettingsWithCompletionHandler(&block);
+  }
+
+  let result = rx.recv().unwrap_or_else(|_| "not_determined".to_string());
+  log::info!("[notif] check_notification_permission_native: {}", result);
+  result
+}
+
+/// Request macOS notification permission via UNUserNotificationCenter.
+/// Only call this when check_notification_permission_native() returns "not_determined".
+/// Returns true if the user grants permission, false if denied.
 #[tauri::command]
 #[cfg(target_os = "macos")]
 fn request_notification_permission_native() -> bool {
@@ -239,6 +269,12 @@ fn request_notification_permission_native() -> bool {
   let granted = rx.recv().unwrap_or(false);
   log::info!("[notif] request_notification_permission_native: granted={}", granted);
   granted
+}
+
+/// Restart the app after an in-app update has been installed.
+#[tauri::command]
+fn relaunch_app(app: tauri::AppHandle) {
+  app.restart();
 }
 
 /// Open the Notifications section of System Settings so the user can enable Pnyx notifications.
@@ -515,28 +551,9 @@ pub fn run() {
       #[cfg(target_os = "macos")]
       register_notification_category();
 
-      // Note: notification permission is requested from JS (plugin-notification) after
-      // the webview loads — more reliable than calling UNUserNotificationCenter here.
-
-      // Check for app updates in the background. Emits "update-available" to the
-      // frontend with the new version string if an update is found.
-      {
-        use tauri_plugin_updater::UpdaterExt;
-        let handle = app.handle().clone();
-        tauri::async_runtime::spawn(async move {
-          match handle.updater() {
-            Ok(updater) => match updater.check().await {
-              Ok(Some(update)) => {
-                log::info!("[updater] update available: {}", update.version);
-                handle.emit("update-available", update.version.clone()).ok();
-              }
-              Ok(None) => log::info!("[updater] app is up to date"),
-              Err(e) => log::warn!("[updater] check failed: {}", e),
-            },
-            Err(e) => log::warn!("[updater] updater unavailable: {}", e),
-          }
-        });
-      }
+      // Note: notification permission is requested from JS after the webview loads.
+      // Update check is also done from JS (plugin-updater) so the Update object
+      // is available in JS for in-app download and install without a second request.
 
       // Request Screen Recording permission on the main thread (required by macOS).
       // This shows the one-time system dialog; subsequent launches are silent no-ops.
@@ -618,6 +635,7 @@ pub fn run() {
     .invoke_handler(tauri::generate_handler![
       ping,
       really_quit,
+      relaunch_app,
       start_oauth_listener,
       start_system_capture,
       stop_system_capture,
@@ -629,6 +647,8 @@ pub fn run() {
       hide_overlay,
       overlay_action,
       store_upcoming_events,
+      #[cfg(target_os = "macos")]
+      check_notification_permission_native,
       #[cfg(target_os = "macos")]
       request_notification_permission_native,
       #[cfg(target_os = "macos")]
