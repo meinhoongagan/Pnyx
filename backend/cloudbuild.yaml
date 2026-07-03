@@ -1,0 +1,17 @@
+steps:
+  - name: gcr.io/cloud-builders/docker
+    env:
+      - DOCKER_BUILDKIT=1
+    args:
+      - build
+      - --file=Dockerfile-optimize
+      - --platform=linux/amd64
+      - --tag=us-central1-docker.pkg.dev/mathnasium-352013/platform-shared/pnyx-cloudbuild:v9
+      - .
+
+images:
+  - us-central1-docker.pkg.dev/mathnasium-352013/platform-shared/pnyx-cloudbuild:v9
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
