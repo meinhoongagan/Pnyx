@@ -56,11 +56,15 @@ fn build_tray_menu(app: &AppHandle<Wry>, meetings: &[TrayMeeting], calendar_conn
     let open = MenuItem::with_id(app, "open-app", "Open Pnyx", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let version_label = format!("Version {}", app.package_info().version);
+    let version = MenuItem::with_id(app, "version", version_label, false, None::<&str>)?;
 
     items.push(Box::new(sep1));
     items.push(Box::new(open));
     items.push(Box::new(sep2));
     items.push(Box::new(quit));
+    items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    items.push(Box::new(version));
 
     let refs: Vec<&dyn IsMenuItem<Wry>> = items.iter().map(|b| b.as_ref()).collect();
     Menu::with_items(app, &refs)
