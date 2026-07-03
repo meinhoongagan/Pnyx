@@ -2,6 +2,7 @@ import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { GoogleLogin } from '@react-oauth/google'
 import { jwtDecode } from 'jwt-decode'
 import { saveAuth, isAuthenticated, type AuthUser } from '@/lib/auth'
+import { api } from '@/lib/api'
 import { useEffect, useState } from 'react'
 
 export const Route = createFileRoute('/login')({
@@ -45,17 +46,24 @@ function buildOAuthUrl(redirectUri: string, codeChallenge: string, state: string
     client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID ?? '',
     redirect_uri: redirectUri,
     response_type: 'code',
-    scope: 'openid email profile',
+    scope: 'openid email profile https://www.googleapis.com/auth/calendar.readonly',
     code_challenge: codeChallenge,
     code_challenge_method: 'S256',
     state,
-    access_type: 'online',
-    prompt: 'select_account',
+    access_type: 'offline',
+    prompt: 'consent',
   })
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`
 }
 
-async function exchangeCodeForIdToken(code: string, verifier: string, redirectUri: string): Promise<string> {
+interface TokenResponse {
+  id_token: string
+  access_token: string
+  refresh_token?: string
+  expires_in?: number
+}
+
+async function exchangeCodeForTokens(code: string, verifier: string, redirectUri: string): Promise<TokenResponse> {
   const resp = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -74,13 +82,40 @@ async function exchangeCodeForIdToken(code: string, verifier: string, redirectUr
   }
   const data = await resp.json()
   if (!data.id_token) throw new Error('No id_token in token response')
-  return data.id_token as string
+  return data as TokenResponse
+}
+
+async function syncCalendarTokens(tokens: TokenResponse, email: string): Promise<void> {
+  try {
+    const expiresAt = tokens.expires_in
+      ? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
+      : undefined
+    await api.post('/api/calendar/sync-oauth', {
+      access_token: tokens.access_token,
+      refresh_token: tokens.refresh_token,
+      token_expires_at: expiresAt,
+      scopes: ['https://www.googleapis.com/auth/calendar.readonly'],
+      external_account_email: email,
+    })
+  } catch (err) {
+    // Non-fatal — user can connect calendar manually in settings
+    console.warn('[login] calendar sync-oauth failed:', err)
+  }
 }
 
 function applyIdToken(idToken: string, navigate: ReturnType<typeof useNavigate>) {
   const decoded = jwtDecode<GoogleJWT>(idToken)
   const user: AuthUser = { email: decoded.email, name: decoded.name, picture: decoded.picture }
   saveAuth(idToken, user)
+  navigate({ to: '/' })
+}
+
+function applyTokens(tokens: TokenResponse, navigate: ReturnType<typeof useNavigate>) {
+  const decoded = jwtDecode<GoogleJWT>(tokens.id_token)
+  const user: AuthUser = { email: decoded.email, name: decoded.name, picture: decoded.picture }
+  saveAuth(tokens.id_token, user)
+  // Sync calendar tokens in the background — non-blocking
+  void syncCalendarTokens(tokens, decoded.email)
   navigate({ to: '/' })
 }
 
@@ -136,8 +171,8 @@ function LoginPage() {
         } catch { /* ignore */ }
 
         try {
-          const idToken = await exchangeCodeForIdToken(code, verifier, redirectUri)
-          applyIdToken(idToken, navigate)
+          const tokens = await exchangeCodeForTokens(code, verifier, redirectUri)
+          applyTokens(tokens, navigate)
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           console.error('[login] token exchange failed:', msg)

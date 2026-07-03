@@ -58,6 +58,19 @@ function AppShellInner() {
     return () => { unlisten?.() }
   }, [])
 
+  // Listen for tray "Connect your calendar →" click
+  useEffect(() => {
+    if (!isDesktop()) return
+    let unlisten: (() => void) | undefined
+    import('@tauri-apps/api/event').then(({ listen }) => {
+      listen<string>('tray://open-settings', (event) => {
+        const tab = event.payload === 'calendar' ? 'Calendar' : undefined
+        openSettings(tab)
+      }).then(fn => { unlisten = fn })
+    })
+    return () => { unlisten?.() }
+  }, [openSettings])
+
   // Check for updates via JS plugin so we keep the Update object for in-app install
   useEffect(() => {
     if (!isDesktop() || !authed) return

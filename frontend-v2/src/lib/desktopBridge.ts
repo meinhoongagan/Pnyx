@@ -20,6 +20,7 @@ interface TrayMeeting {
 
 let _bridgeInitialized = false
 let _cachedEvents: CalendarEvent[] = []
+let _calendarConnected = false
 let _fastTimerId: any = null
 let _slowTimerId: any = null
 // Fire once at exact meeting start time
@@ -100,7 +101,7 @@ async function refreshTrayDisplay() {
 
   try {
     const { invoke } = await import('@tauri-apps/api/core')
-    await invoke('update_tray_meetings', { meetings: trayMeetings })
+    await invoke('update_tray_meetings', { meetings: trayMeetings, calendarConnected: _calendarConnected })
   } catch (err) {
     console.warn('[desktopBridge] update_tray_meetings failed:', err)
   }
@@ -124,8 +125,10 @@ export async function syncCalendarEvents() {
   try {
     const res = await api.get<{ status: string; events?: CalendarEvent[] }>('/api/calendar/upcoming-meetings')
     freshEvents = res.events ?? []
+    _calendarConnected = true
   } catch (err) {
     console.warn('[desktopBridge] backend calendar sync failed:', err)
+    _calendarConnected = false
   }
 
   // 2. Merge with native EventKit events (catches events even when backend is offline)

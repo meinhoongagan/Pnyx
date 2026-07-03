@@ -34,10 +34,13 @@ pub struct TrayMeeting {
 ///   Open Pnyx
 ///   ─────────────────────────────
 ///   Quit
-fn build_tray_menu(app: &AppHandle<Wry>, meetings: &[TrayMeeting]) -> tauri::Result<Menu<Wry>> {
+fn build_tray_menu(app: &AppHandle<Wry>, meetings: &[TrayMeeting], calendar_connected: bool) -> tauri::Result<Menu<Wry>> {
     let mut items: Vec<Box<dyn IsMenuItem<Wry>>> = Vec::new();
 
-    if meetings.is_empty() {
+    if !calendar_connected {
+        let item = MenuItem::with_id(app, "connect-calendar", "Connect your calendar →", true, None::<&str>)?;
+        items.push(Box::new(item));
+    } else if meetings.is_empty() {
         let placeholder = MenuItem::with_id(app, "no-meetings", "No meetings today", false, None::<&str>)?;
         items.push(Box::new(placeholder));
     } else {
@@ -69,7 +72,7 @@ fn build_tray_menu(app: &AppHandle<Wry>, meetings: &[TrayMeeting]) -> tauri::Res
 /// Right-click → menu (meetings, Open Pnyx, Quit).
 /// Meeting items emit `tray://open-meeting` with the calendar event ID.
 pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
-    let initial_menu = build_tray_menu(app, &[])?;
+    let initial_menu = build_tray_menu(app, &[], false)?;
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(make_image(ICON_IDLE_RGBA))
@@ -91,6 +94,15 @@ pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
                 }
             } else {
                 match id {
+                    "connect-calendar" => {
+                        #[cfg(target_os = "macos")]
+                        super::set_activation_policy(false);
+                        if let Some(w) = app.get_webview_window("main") {
+                            w.show().ok();
+                            w.set_focus().ok();
+                        }
+                        app.emit("tray://open-settings", "calendar").ok();
+                    }
                     "open-app" => {
                         // Restore regular policy (Dock icon) before showing window.
                         #[cfg(target_os = "macos")]
@@ -128,12 +140,12 @@ pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
 /// Update the tray menu with fresh upcoming meeting data.
 /// Called from the TypeScript side whenever calendar events are refreshed.
 #[tauri::command]
-pub fn update_tray_meetings(meetings: Vec<TrayMeeting>, app: AppHandle) -> Result<(), String> {
+pub fn update_tray_meetings(meetings: Vec<TrayMeeting>, calendar_connected: bool, app: AppHandle) -> Result<(), String> {
     let tray = app
         .tray_by_id(TRAY_ID)
         .ok_or_else(|| "tray not found".to_string())?;
 
-    let new_menu = build_tray_menu(&app, &meetings).map_err(|e| e.to_string())?;
+    let new_menu = build_tray_menu(&app, &meetings, calendar_connected).map_err(|e| e.to_string())?;
     tray.set_menu(Some(new_menu)).map_err(|e| e.to_string())?;
 
     Ok(())
