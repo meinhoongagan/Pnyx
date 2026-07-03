@@ -98,9 +98,9 @@ function dims(mode: ViewMode, sw: number, fs: { w: number; h: number }) {
 
 // ── Shared panel content ──────────────────────────────────────────────────────
 
-interface PanelProps { meetingId: string; mode: ViewMode; onModeChange: (m: ViewMode) => void; onClose: () => void }
+interface PanelProps { meetingId: string; liveContext?: string; mode: ViewMode; onModeChange: (m: ViewMode) => void; onClose: () => void }
 
-function PanelContent({ meetingId, mode, onModeChange, onClose }: PanelProps) {
+function PanelContent({ meetingId, liveContext, mode, onModeChange, onClose }: PanelProps) {
   const [input, setInput] = useState('')
   const [messages, setMessages] = useState<Message[]>([])
   const [isAsking, setIsAsking] = useState(false)
@@ -117,7 +117,11 @@ function PanelContent({ meetingId, mode, onModeChange, onClose }: PanelProps) {
     setInput(''); setIsAsking(true)
     try {
       let ans = ''
-      for await (const c of streamText('/chat-meeting', { meeting_id: meetingId, question: q })) {
+      const payload: Record<string, unknown> = { meeting_id: meetingId, question: q }
+      // During live recording the transcript is only in memory — pass it directly
+      // so the backend doesn't have to hit the DB (where nothing is saved yet).
+      if (liveContext) payload.context_text = liveContext
+      for await (const c of streamText('/chat-meeting', payload)) {
         ans += c
         setMessages(p => { const u = [...p]; u[u.length - 1] = { role: 'ai', text: ans }; return u })
       }
@@ -196,6 +200,16 @@ function useActiveMeetingId() {
   return meetingId ?? loc.match(/\/meeting\/([^/]+)/)?.[1] ?? 'cross'
 }
 
+function useLiveContext(): string | undefined {
+  const { transcript, status } = useRecording()
+  if (status !== 'recording' && status !== 'paused') return undefined
+  const text = transcript
+    .filter(l => !l.partial && l.text.trim())
+    .map(l => l.text)
+    .join('\n')
+  return text || undefined
+}
+
 // ── Main export ──────────────────────────────────────────────────────────────
 
 export function FloatingAskAI() {
@@ -208,6 +222,7 @@ export function FloatingAskAI() {
   const toFull = useCallback(() => setMode('fullscreen'), [setMode])
   const toSide = useCallback(() => setMode('sidebar'), [setMode])
 
+  const liveContext = useLiveContext()
   const { width: sw, onDragStart: sideDrag } = useSidebarResize(toFull, setDragging)
   const { size: fs, onTopDrag, onLeftDrag } = useFloatingResize(toSide, toFull, setDragging)
 
@@ -232,7 +247,7 @@ export function FloatingAskAI() {
           {mode === 'floating' && <TopHandle onDrag={onTopDrag} />}
           {mode === 'floating' && <LeftHandle onDrag={onLeftDrag} />}
           {mode === 'sidebar' && <LeftHandle onDrag={sideDrag} />}
-          <PanelContent meetingId={meetingId} mode={mode} onModeChange={setMode} onClose={() => setOpen(false)} />
+          <PanelContent meetingId={meetingId} liveContext={liveContext} mode={mode} onModeChange={setMode} onClose={() => setOpen(false)} />
         </div>
       )}
       <button onClick={() => setOpen(o => !o)}
