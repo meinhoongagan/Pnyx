@@ -134,10 +134,13 @@ function AppShellInner() {
 
   if (!authed) return null
 
+  const [updateError, setUpdateError] = useState<string | null>(null)
+
   const handleInstallUpdate = async () => {
     if (!updateRef.current) return
     setUpdating(true)
     setUpdateProgress(0)
+    setUpdateError(null)
     let downloaded = 0
     let total = 0
     try {
@@ -151,12 +154,20 @@ function AppShellInner() {
           setUpdateProgress(100)
         }
       })
-      // Relaunch after install
-      const { invoke } = await import('@tauri-apps/api/core')
-      await invoke('relaunch_app')
-    } catch {
+      // Relaunch after install — invoke may throw since the process is replaced;
+      // that's expected on success, so don't show that as an error.
+      try {
+        const { invoke } = await import('@tauri-apps/api/core')
+        await invoke('relaunch_app')
+      } catch {
+        // Process replaced — normal for a successful restart
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.error('[updater] install failed:', msg)
       setUpdating(false)
       setUpdateProgress(0)
+      setUpdateError(msg)
     }
   }
 
@@ -259,28 +270,53 @@ function AppShellInner() {
               </div>
             )}
 
+            {updateError && (
+              <div className="flex flex-col gap-2">
+                <p className="text-[12px] m-0" style={{ color: '#ff453a' }}>
+                  Auto-update failed. Download and install manually instead.
+                </p>
+                <a
+                  href={`https://github.com/gagan-a11y/Pnyx-release/releases/latest`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[12px] underline"
+                  style={{ color: '#a78bfa' }}
+                  onClick={async () => {
+                    try {
+                      const { open } = await import('@tauri-apps/plugin-shell')
+                      await open(`https://github.com/gagan-a11y/Pnyx-release/releases/latest`)
+                    } catch { /* ignore */ }
+                  }}
+                >
+                  Open download page →
+                </a>
+              </div>
+            )}
+
             <div className="flex gap-3 justify-end">
               {!updating && (
                 <button
-                  onClick={() => setUpdateVersion(null)}
+                  onClick={() => { setUpdateVersion(null); setUpdateError(null) }}
                   className="px-4 py-[9px] rounded-xl text-[13px] font-medium cursor-pointer border-none transition-all hover:brightness-110"
                   style={{ background: 'rgba(255,255,255,0.09)', color: 'rgba(255,255,255,0.75)' }}
                 >
                   Later
                 </button>
               )}
-              <button
-                onClick={handleInstallUpdate}
-                disabled={updating}
-                className="px-4 py-[9px] rounded-xl text-[13px] font-semibold border-none transition-all"
-                style={{
-                  background: updating ? 'rgba(167,139,250,0.1)' : 'rgba(167,139,250,0.18)',
-                  color: updating ? 'rgba(167,139,250,0.4)' : '#a78bfa',
-                  cursor: updating ? 'default' : 'pointer',
-                }}
-              >
-                {updating ? 'Updating…' : 'Update Now'}
-              </button>
+              {!updateError && (
+                <button
+                  onClick={handleInstallUpdate}
+                  disabled={updating}
+                  className="px-4 py-[9px] rounded-xl text-[13px] font-semibold border-none transition-all"
+                  style={{
+                    background: updating ? 'rgba(167,139,250,0.1)' : 'rgba(167,139,250,0.18)',
+                    color: updating ? 'rgba(167,139,250,0.4)' : '#a78bfa',
+                    cursor: updating ? 'default' : 'pointer',
+                  }}
+                >
+                  {updating ? 'Updating…' : 'Update Now'}
+                </button>
+              )}
             </div>
           </div>
         </div>

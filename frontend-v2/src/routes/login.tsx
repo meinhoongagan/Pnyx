@@ -3,7 +3,7 @@ import { GoogleLogin } from '@react-oauth/google'
 import { jwtDecode } from 'jwt-decode'
 import { saveAuth, isAuthenticated, type AuthUser } from '@/lib/auth'
 import { api } from '@/lib/api'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 export const Route = createFileRoute('/login')({
   component: LoginPage,
@@ -125,6 +125,7 @@ function LoginPage() {
   const navigate = useNavigate()
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const unlistenOAuthRef = useRef<(() => void) | null>(null)
 
   // Already logged in → skip to home
   useEffect(() => {
@@ -179,7 +180,7 @@ function LoginPage() {
           setError(`Sign-in failed: ${msg}`)
           setLoading(false)
         }
-      }).then(fn => { unlisten = fn })
+      }).then(fn => { unlisten = fn; unlistenOAuthRef.current = fn })
 
       listen<string>('oauth://callback-error', (event) => {
         setError(`Sign-in cancelled: ${event.payload}`)
@@ -187,8 +188,23 @@ function LoginPage() {
       }).then(fn => { unlistenError = fn })
     })
 
-    return () => { unlisten?.(); unlistenError?.() }
+    return () => { unlisten?.(); unlistenError?.(); unlistenOAuthRef.current = null }
   }, [navigate])
+
+  // Tray "Quit" on the login page — no confirmation needed, just quit
+  useEffect(() => {
+    if (!isTauri) return
+    let unlisten: (() => void) | undefined
+    import('@tauri-apps/api/event').then(({ listen }) => {
+      listen('tray://quit-requested', async () => {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core')
+          await invoke('really_quit')
+        } catch { /* ignore */ }
+      }).then(fn => { unlisten = fn })
+    })
+    return () => { unlisten?.() }
+  }, [])
 
   async function handleTauriSignIn() {
     try {
@@ -243,18 +259,36 @@ function LoginPage() {
 
           <div className="flex flex-col gap-3 w-full">
             {isTauri ? (
-              <button
-                onClick={handleTauriSignIn}
-                disabled={loading}
-                className="flex items-center justify-center gap-3 px-6 py-3 rounded-full font-semibold text-[14px] border-none cursor-pointer transition-opacity hover:opacity-90 w-full disabled:opacity-50"
-                style={{ background: '#fff', color: '#1a1a1a' }}
-              >
-                {loading ? (
-                  <span style={{ color: '#1a1a1a' }}>Waiting for sign-in…</span>
-                ) : (
-                  <><GoogleIcon />Sign in with Google</>
+              <>
+                <button
+                  onClick={handleTauriSignIn}
+                  disabled={loading}
+                  className="flex items-center justify-center gap-3 px-6 py-3 rounded-full font-semibold text-[14px] border-none cursor-pointer transition-opacity hover:opacity-90 w-full disabled:opacity-50"
+                  style={{ background: '#fff', color: '#1a1a1a' }}
+                >
+                  {loading ? (
+                    <span style={{ color: '#1a1a1a' }}>Waiting for sign-in…</span>
+                  ) : (
+                    <><GoogleIcon />Sign in with Google</>
+                  )}
+                </button>
+                {loading && (
+                  <button
+                    onClick={() => {
+                      unlistenOAuthRef.current?.()
+                      unlistenOAuthRef.current = null
+                      localStorage.removeItem('pnyx_oauth_verifier')
+                      localStorage.removeItem('pnyx_oauth_redirect_uri')
+                      setLoading(false)
+                      setError(null)
+                    }}
+                    className="text-[13px] cursor-pointer border-none bg-transparent transition-opacity hover:opacity-80"
+                    style={{ color: 'rgba(255,255,255,0.4)' }}
+                  >
+                    Cancel
+                  </button>
                 )}
-              </button>
+              </>
             ) : (
               <div className="flex justify-center w-full">
                 <GoogleLogin
