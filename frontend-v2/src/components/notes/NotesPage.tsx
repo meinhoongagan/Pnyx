@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { useParams, useNavigate } from '@tanstack/react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Copy, Share2, Sparkles, Trash2, RefreshCw, Pencil, Search, X, ChevronDown } from 'lucide-react'
+import { Copy, Share2, Sparkles, Trash2, RefreshCw, Pencil, Search, X, ChevronDown, Square } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { cn } from '@/lib/cn'
 import { api } from '@/lib/api'
@@ -27,10 +27,29 @@ function fmtTimestamp(ts: string): string {
 function separateObservations(md: string) {
   return md.replace(/([^\n])\n([ \t]*\*{0,2}Observation\*{0,2}:)/gi, (_m, p, o) => `${p}\n\n${o}`)
 }
-function hideEvidence(md: string) {
-  return md.replace(/\*{0,2}Evidence\*{0,2}:\s*"?([^\n]+?)"?\s*(?=\n|$)/gi, (_m, t) => `\`__EV:${t.trim()}\``)
+// Inline evidence lines onto the preceding bullet instead of leaving them as
+// separate list items. Handles any form the LLM produces:
+//   "  - **Evidence**: text", "  Evidence: text", "Evidence: text"
+function inlineEvidence(md: string): string {
+  const lines = md.split('\n')
+  const out: string[] = []
+  for (const line of lines) {
+    const m = line.match(/^[ \t]*[-*]?[ \t]*\*{0,2}Evidence\*{0,2}:\s*"?(.+?)"?\s*$/)
+    if (m) {
+      // Find the last non-blank line in out and append the evidence token inline
+      let i = out.length - 1
+      while (i >= 0 && out[i].trim() === '') i--
+      if (i >= 0) {
+        out[i] = out[i].trimEnd() + ' `__EV:' + m[1].trim() + '`'
+      }
+      // Drop the evidence line itself — it is now inlined above
+    } else {
+      out.push(line)
+    }
+  }
+  return out.join('\n')
 }
-const preprocess = (md: string) => hideEvidence(separateObservations(md))
+const preprocess = (md: string) => inlineEvidence(separateObservations(md))
 
 const mdComponents = {
   h1: ({ children }: { children?: React.ReactNode }) => <h1 className="text-[22px] font-bold mt-8 mb-3 tracking-tight" style={{ color: '#fff' }}>{children}</h1>,
@@ -190,8 +209,13 @@ export function NotesPage() {
     return false
   })
 
+  const [generationCancelled, setGenerationCancelled] = useState(false)
+
   const generateMutation = useMutation({
-    mutationFn: () => api.post<{ status: string }>('/generate-detailed-notes', { meeting_id: meetingId, template_id: 'auto', model: 'gemini' }),
+    mutationFn: () => {
+      setGenerationCancelled(false)
+      return api.post<{ status: string }>('/generate-detailed-notes', { meeting_id: meetingId, template_id: 'auto', model: 'gemini' })
+    },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['summary', meetingId] }),
   })
 
@@ -247,11 +271,17 @@ export function NotesPage() {
     queryClient.invalidateQueries({ queryKey: ['summary', meetingId] })
   }, [queryClient, meetingId])
 
+  const handleProgressError = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ['summary', meetingId] })
+  }, [queryClient, meetingId])
+
   const notesStatus = summaryResp?.status
   const markdown = summaryResp?.data?.markdown
   const hasNotes = notesStatus === 'completed' && !!markdown
   const hasTranscript = (meeting?.transcripts?.length ?? 0) > 0
-  const showProgress = !hasNotes && notesStatus !== 'failed' && (hasTranscript || (notesStatus && notesStatus !== 'unknown'))
+  // Exclude 'completed' to break the loop where status=completed but markdown is missing.
+  // Also hide progress when user explicitly cancelled the generation.
+  const showProgress = !generationCancelled && !hasNotes && notesStatus !== 'failed' && notesStatus !== 'completed' && (hasTranscript || (notesStatus && notesStatus !== 'unknown'))
 
   // Once transcript lands, stop the aggressive poll
   useEffect(() => {
@@ -363,15 +393,25 @@ export function NotesPage() {
               <>
                 {hasNotes && (
                   <>
-                    <button
-                      onClick={() => { justGenerated.current = true; generateMutation.mutate() }}
-                      disabled={generateMutation.isPending}
-                      title="Regenerate notes"
-                      className="flex items-center justify-center rounded-[9px] border-none cursor-pointer hover:bg-white/10 disabled:opacity-40"
-                      style={{ background: 'rgba(255,255,255,0.05)', color: 'rgba(255,255,255,0.55)', width: 32, height: 32 }}
-                    >
-                      <RefreshCw size={14} className={generateMutation.isPending ? 'animate-spin' : ''} />
-                    </button>
+                    {generateMutation.isPending ? (
+                      <button
+                        onClick={() => generateMutation.reset()}
+                        title="Stop regenerating"
+                        className="flex items-center justify-center rounded-[9px] border-none cursor-pointer hover:bg-white/10"
+                        style={{ background: 'rgba(255,69,58,0.08)', color: '#ff453a', width: 32, height: 32 }}
+                      >
+                        <Square size={12} fill="#ff453a" />
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => { justGenerated.current = true; generateMutation.mutate() }}
+                        title="Regenerate notes"
+                        className="flex items-center justify-center rounded-[9px] border-none cursor-pointer hover:bg-white/10"
+                        style={{ background: 'rgba(255,255,255,0.05)', color: 'rgba(255,255,255,0.55)', width: 32, height: 32 }}
+                      >
+                        <RefreshCw size={14} />
+                      </button>
+                    )}
                     <button
                       onClick={handleEdit}
                       className="flex items-center gap-[7px] text-[13px] font-medium px-[14px] py-[7px] rounded-[9px] border-none cursor-pointer hover:bg-white/10"
@@ -482,7 +522,12 @@ export function NotesPage() {
                     </div>
                   )
                 ) : showProgress ? (
-                  <NotesProgress meetingId={meetingId} onDone={handleProgressDone} />
+                  <NotesProgress
+                    meetingId={meetingId}
+                    onDone={handleProgressDone}
+                    onError={handleProgressError}
+                    onCancel={() => { setGenerationCancelled(true); generateMutation.reset() }}
+                  />
                 ) : likelyProcessing ? (
                   <div className="mt-10 flex flex-col gap-3 animate-pulse">
                     <div className="h-4 rounded-md" style={{ width: '58%', background: 'rgba(255,255,255,0.07)' }} />
@@ -502,7 +547,9 @@ export function NotesPage() {
                   <div className="flex flex-col items-start gap-5 mt-2">
                     <p className="text-[15px] leading-relaxed m-0" style={{ color: 'rgba(255,255,255,0.4)' }}>
                       {!hasTranscript ? 'No transcript yet — start a recording or import an audio file.'
-                        : (notesStatus === 'failed' ? 'Notes generation failed.' : 'No notes yet.')}
+                        : notesStatus === 'failed' ? 'Notes generation failed.'
+                        : notesStatus === 'completed' ? 'Notes were generated but could not be loaded. Please regenerate.'
+                        : 'No notes yet.'}
                     </p>
                     {hasTranscript && (
                       <button onClick={() => { justGenerated.current = true; generateMutation.mutate() }} disabled={generateMutation.isPending}

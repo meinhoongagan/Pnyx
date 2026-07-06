@@ -15,8 +15,8 @@ import os
 #   - Behavior compiler
 #
 # Override via environment variable:
-#   GEMINI_DEFAULT_MODEL=gemini-3.5-flash
-GEMINI_DEFAULT_MODEL: str = os.getenv("GEMINI_DEFAULT_MODEL", "gemini-3.5-flash")
+#   GEMINI_DEFAULT_MODEL=gemini-2.5-flash
+GEMINI_DEFAULT_MODEL: str = os.getenv("GEMINI_DEFAULT_MODEL", "gemini-2.5-flash")
 
 # Ordered list of Gemini models to try before giving up on Gemini entirely.
 # The gateway retries within this chain on model_not_found errors (e.g. a model

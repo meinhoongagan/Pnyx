@@ -39,6 +39,7 @@ function AppShellInner() {
   const [detectedMeeting, setDetectedMeeting] = useState<DetectedMeeting | null>(null)
   const [showQuitConfirm, setShowQuitConfirm] = useState(false)
   const [notifDenied, setNotifDenied] = useState(false)
+  const notifChecked = useRef(false)
   const { startRecording, status } = useRecording()
 
   // Update state
@@ -83,20 +84,33 @@ function AppShellInner() {
     }).catch(() => {})
   }, [authed])
 
-  // Check notification permission via native Rust commands (NOT the Tauri plugin —
-  // plugin's isPermissionGranted() reads window.Notification.permission from WKWebView
-  // which is always 'granted', never touching macOS TCC).
-  // async Rust commands use tokio oneshot channels so the ObjC completion handler
-  // (fires on macOS main thread) can run while the tokio task yields — no deadlock.
+  // Notification permission — run at most ONCE per installation.
+  // 'pnyx:notif_asked' is written in every exit path so subsequent launches
+  // skip this block entirely, regardless of what the Rust commands return.
+  // This prevents the modal from re-appearing when the ObjC channel closes
+  // early and the Rust commands fall back to "not_determined" / false.
   useEffect(() => {
-    if (!isDesktop() || !authed) return
-    import('@tauri-apps/api/core').then(async ({ invoke }) => {
-      const status = await invoke<string>('check_notification_permission_native')
-      if (status === 'authorized') return
-      // not_determined → show macOS dialog; denied → silent no-op, returns false
-      const granted = await invoke<boolean>('request_notification_permission_native')
-      if (!granted) setNotifDenied(true)
-    }).catch(() => {})
+    if (!isDesktop() || !authed || notifChecked.current) return
+    notifChecked.current = true
+    // Already ran on a previous launch — never ask again.
+    if (
+      localStorage.getItem('pnyx:notif_asked') === '1' ||
+      localStorage.getItem('pnyx:notif_granted') === '1'
+    ) return
+    const done = () => localStorage.setItem('pnyx:notif_asked', '1')
+    setTimeout(() => {
+      import('@tauri-apps/api/core').then(async ({ invoke }) => {
+        try {
+          const permStatus = await invoke<string>('check_notification_permission_native')
+          if (permStatus === 'authorized') { done(); return }
+          if (permStatus === 'denied')     { done(); setNotifDenied(true); return }
+          // 'not_determined' — try to show macOS system dialog
+          const granted = await invoke<boolean>('request_notification_permission_native')
+          done()
+          if (!granted) setNotifDenied(true)
+        } catch { done() }
+      }).catch(done)
+    }, 2000)
   }, [authed])
 
   useEffect(() => {
@@ -177,6 +191,7 @@ function AppShellInner() {
         <MeetingDetectedBanner
           onStartRecording={() => {
             setDetectedMeeting(null)
+            void startRecording(detectedMeeting.window_title || detectedMeeting.source || undefined)
             navigate({ to: '/recording' })
           }}
         />

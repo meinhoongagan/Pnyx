@@ -199,24 +199,45 @@ def _build_topic_facts_block(facts: EnrichedStructuredFacts) -> str:
     if facts.meeting_summary:
         sections.append("=== RUNNING MEETING SUMMARY (AI participant, highest fidelity) ===\n" + facts.meeting_summary)
 
+    # Cross-topic dedup: same fact may be extracted from multiple overlapping segments.
+    # Each fact appears only in the first topic that claims it.
+    seen_decisions: set = set()
+    seen_actions: set = set()
+    seen_discussions: set = set()
+    seen_risks: set = set()
+    seen_metrics: set = set()
+
     for tf in facts.topic_facts:
-        if not any([tf.decisions, tf.actions, tf.discussions, tf.risks, tf.metrics]):
+        decisions = [d for d in tf.decisions if d.title.lower().strip() not in seen_decisions]
+        actions = [a for a in tf.actions if a.task.lower().strip()[:60] not in seen_actions]
+        discussions = [d for d in tf.discussions if d.title.lower().strip() not in seen_discussions]
+        risks = [r for r in tf.risks if r.title.lower().strip() not in seen_risks]
+        metrics = [m for m in tf.metrics if f"{m.label}:{m.value}".lower() not in seen_metrics]
+
+        if not any([decisions, actions, discussions, risks, metrics]):
             continue
+
+        seen_decisions.update(d.title.lower().strip() for d in decisions)
+        seen_actions.update(a.task.lower().strip()[:60] for a in actions)
+        seen_discussions.update(d.title.lower().strip() for d in discussions)
+        seen_risks.update(r.title.lower().strip() for r in risks)
+        seen_metrics.update(f"{m.label}:{m.value}".lower() for m in metrics)
+
         block = [f"─── TOPIC: {tf.topic} ───"]
-        for i, d in enumerate(tf.decisions):
+        for i, d in enumerate(decisions):
             block.append(_fmt_decision(d, i))
-        for i, a in enumerate(tf.actions):
+        for i, a in enumerate(actions):
             block.append(_fmt_action(a, i))
         # Split discussions into debates (both positions present) and regular open items
-        debates = [d for d in tf.discussions if d.position_a and d.position_b]
-        regular = [d for d in tf.discussions if not (d.position_a and d.position_b)]
+        debates = [d for d in discussions if d.position_a and d.position_b]
+        regular = [d for d in discussions if not (d.position_a and d.position_b)]
         for i, d in enumerate(debates):
             block.append(_fmt_debate(d, i))
         for i, d in enumerate(regular):
             block.append(_fmt_discussion(d, i))
-        for i, r in enumerate(tf.risks):
+        for i, r in enumerate(risks):
             block.append(_fmt_risk(r, i))
-        for i, m in enumerate(tf.metrics):
+        for i, m in enumerate(metrics):
             block.append(_fmt_metric(m, i))
         sections.append("\n".join(block))
 
