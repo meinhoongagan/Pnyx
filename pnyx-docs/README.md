@@ -1,8 +1,15 @@
-# Meeting Co-Pilot Documentation
+# Pnyx Documentation
 
-**Meeting Co-Pilot** is a web-based collaborative meeting assistant built for real office use. This directory contains all documentation for building and deploying Meeting Co-Pilot.
+**Pnyx** is an AI meeting co-pilot: it joins meetings (via a Recall.ai bot for
+Zoom/Meet/Teams, or the desktop app's mic capture for in-room meetings), transcribes
+in real time, generates structured notes, and answers questions about your meeting
+history through a RAG chatbot. This directory contains architecture notes, feature
+specs, and implementation history.
 
-> 📝 **Note**: This project is forked from Meetily (desktop app) but is being rebuilt as a web application with multi-user collaboration features for office teams.
+> 📝 **Note**: Some documents below are historical/planning artifacts from earlier
+> phases of the project and may describe features or architecture choices that have
+> since changed — see the [root README](../README.md) for the current, accurate
+> picture of the product and its architecture.
 
 ---
 
@@ -54,41 +61,35 @@ Detailed technical specifications for specific features.
 ## 🗂️ Repository Structure
 
 ```
-meeting-co-pilot/
+Pnyx/
 ├── pnyx-docs/                   # Documentation Root
 │   ├── roadmap/                 # Phased Implementation Plans
 │   ├── architecture/            # Design & System Specs
 │   └── features/                # Individual Feature Specs
 │
-├── CLAUDE.md                    # Main AI Agent Guide
 ├── backend/                     # FastAPI backend
-└── frontend/                    # Next.js frontend
+├── frontend-v2/                 # Desktop app (Tauri + React) — current client
+├── frontend/                    # Legacy Next.js client (superseded)
+└── chrome-extension/            # Calendar-reminder browser extension
 ```
 
 ---
 
 ## 🎯 Project Goals
 
-### What We're Building
-A **web-based collaborative meeting assistant** for office teams:
+### What Pnyx is
 
-1. **Real-Time Collaboration**
-   - Multiple participants see same live transcript
-   - No installation (just URL)
-   - Works with room mics or laptops
+1. **A meeting bot that joins for you**
+   - Recall.ai-based bot joins Zoom/Meet/Teams on invite
+   - Desktop app captures room-mic audio for in-person meetings
 
-2. **AI-Powered Features**
-   - Live transcription (Whisper Large v3 via Groq)
-   - Auto action item extraction
-   - "Catch me up" for late joiners
-   - Q&A with meeting context
+2. **AI-powered notes, not raw transcripts**
+   - Topic segmentation, fact extraction, meeting-type-aware note structure
+   - Live AI participant that can flag unresolved questions or missing decisions
 
-3. **Cross-Meeting Intelligence**
-   - Link related meetings
-   - Surface past decisions
-   - Track action items over time
+3. **Cross-meeting intelligence**
+   - RAG chatbot over current + linked + workspace-wide meeting history
+   - Link related meetings, surface past decisions instead of re-litigating them
 
----
-
-**Version**: 0.2.0-beta
-**Last Updated**: Jan 30, 2026
+See the [root README](../README.md) for the current, canonical description of the
+product and its architecture.

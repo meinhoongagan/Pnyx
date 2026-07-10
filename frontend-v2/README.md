@@ -1,73 +1,63 @@
-# React + TypeScript + Vite
+# Pnyx Desktop App
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+The current, actively developed Pnyx client — a React app wrapped in a Tauri 2
+desktop shell (macOS/Windows). See the [root README](../README.md) for what Pnyx does
+and how this fits into the overall architecture.
 
-Currently, two official plugins are available:
+> `frontend/` (Next.js) elsewhere in this repo is the legacy, pre-desktop-migration
+> client. This directory is the one to build on.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Stack
 
-## React Compiler
+React 19 + TypeScript, Vite, TanStack Router + TanStack Query for routing/data, Tailwind
+CSS 4, Tauri 2 (Rust) for the native shell.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Running it
 
-## Expanding the ESLint configuration
+```bash
+bun install
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+# desktop app (native window, hot reload)
+bun run tauri:dev
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+# or just the web UI, no desktop wrapper — served on :3118
+bun run dev
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+Requires a running backend (see [`../backend/README.md`](../backend/README.md)). Point
+the app at your backend URL via the environment configuration used at build time.
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+## Building
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```bash
+bun run tauri:build   # → src-tauri/target/release/bundle/
 ```
+
+macOS builds work directly from macOS. Windows builds require a Windows host or CI
+(Tauri has no practical cross-compile path) — see
+[`src-tauri/README.md`](src-tauri/README.md) for details.
+
+## Structure
+
+```
+src/routes/       TanStack Router routes — home, login, recording, meeting detail,
+                   settings, overlay window, OAuth callback
+src/components/    Feature components (recording, notes, chat, settings, sidebar)
+src/lib/           Client-side logic — including E2EE key management
+                   (key_manager.ts, key_sync.ts, decryption.worker.ts)
+src-tauri/         Rust/Tauri desktop shell — deep-link OAuth callback, notifications,
+                   auto-updater, system tray
+```
+
+## Notable features implemented here
+
+- **Live recording UI** streaming audio to the backend and rendering partial/final
+  transcripts in real time.
+- **Notes UI** with a chat panel to ask questions about a meeting and evidence/citation
+  links back to the source transcript.
+- **An overlay window** — a separate always-on-top Tauri window, for surfacing live
+  context without switching away from a call.
+- **Opt-in end-to-end encryption**: client-side key generation and sync, with
+  decryption performed in a Web Worker so the main thread never blocks on it.
+- **OS-level integration**: system tray, native notifications, `pnyx://` deep links for
+  completing OAuth outside the app's webview, and auto-updates via GitHub Releases.

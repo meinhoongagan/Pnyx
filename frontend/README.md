@@ -1,4 +1,8 @@
-# Pnyx - Frontend
+# Pnyx - Frontend (Legacy)
+
+> **This client is superseded by [`frontend-v2/`](../frontend-v2/), a Tauri desktop
+> app.** It's kept here for reference but is not where active development happens —
+> see the [root README](../README.md) for the current architecture.
 
 A modern web application for recording, transcribing, and analyzing meetings with AI assistance. Built with Next.js.
 

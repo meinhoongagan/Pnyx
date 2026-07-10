@@ -1,103 +1,156 @@
-<div align="center" style="border-bottom: none">
-    <h1>
-        Meeting Co-Pilot
-        <br>
-        AI-Powered Collaborative Meeting Assistant
-    </h1>
-    <br>
-    <img src="https://img.shields.io/badge/License-MIT-blue" alt="License">
-    <img src="https://img.shields.io/badge/Platform-Web-brightgreen" alt="Platform">
-    <br>
-    <h3>
-    <br>
-    Open Source • Real-Time Transcription • AI-Powered
-    </h3>
-    <p align="center">
+<div align="center">
 
- A web-based collaborative meeting assistant with real-time transcription using Groq Whisper API. Designed for on-site meetings with live transcript sharing, AI-powered catch-up features, and cross-meeting context.
-</p>
+# Pnyx
+
+**An AI meeting co-pilot that joins your calls, takes real notes, and remembers everything so you don't have to.**
+
+<img src="https://img.shields.io/badge/License-MIT-blue" alt="License">
+<img src="https://img.shields.io/badge/Backend-FastAPI-009688" alt="Backend">
+<img src="https://img.shields.io/badge/Desktop-Tauri%202-24C8DB" alt="Desktop">
+<img src="https://img.shields.io/badge/Status-Pre--release-orange" alt="Status">
 
 </div>
 
-<details>
-<summary>Table of Contents</summary>
+## Why this exists
 
-- [Introduction](#introduction)
-- [Features](#features)
-- [Installation](#installation)
-- [System Architecture](#system-architecture)
-- [For Developers](#for-developers)
-- [Contributing](#contributing)
-- [License](#license)
+Most "meeting note-taker" products stop at transcription: they hand you a wall of text and call it done. In practice, that text is only useful if someone reads it — and by the third meeting of the day, nobody does. The actual problems people have with meetings are:
 
-</details>
+- **You zone out for five minutes and lose the thread.** Nobody wants to interrupt to ask "wait, what did we decide?"
+- **Decisions and action items get made verbally and never written down anywhere durable.**
+- **Context from three meetings ago is gone** the moment the call ends — there's no way to ask "didn't we already discuss this?" without manually re-reading old transcripts.
+- **Existing tools are either desktop-only and can't join a Zoom/Meet/Teams call on your behalf, or web-only and can't sit quietly in a physical meeting room.**
 
-## Introduction
+Pnyx is built to close that gap: it produces meeting notes worth reading (not just a transcript dump), lets you ask questions about a meeting *while it's still happening*, and keeps a searchable memory across meetings so decisions don't evaporate.
 
-Meeting Co-Pilot is a web-based collaborative meeting assistant forked from Meetily. It provides real-time transcription using Groq Whisper API with support for Hindi/English (Hinglish) mixed-language meetings.
+## What it does
 
-**Key Differences from Meetily:**
-- **Web-based**: Pure Next.js + FastAPI (no Tauri desktop app)
-- **Real-time streaming**: Continuous PCM audio streaming with ~1-2s latency
-- **Groq Whisper API**: Cloud-based transcription for faster processing
-- **Collaborative**: Designed for multi-participant on-site meetings
+- **Joins meetings for you.** Point Pnyx at a Zoom/Google Meet/Microsoft Teams link and a bot (via [Recall.ai](https://www.recall.ai/)) joins, records, and streams audio back for live transcription — no browser extension or desktop capture required for online calls.
+- **Also works in the room.** For in-person meetings, the desktop app (or a browser tab) captures the room mic directly and streams it through the same real-time pipeline.
+- **Real-time, multilingual transcription.** Continuous audio is chunked, run through voice-activity detection, and sent to cloud ASR (Groq Whisper by default, with Deepgram and ElevenLabs as alternate/fallback providers), with auto language detection tuned for Hindi/English (Hinglish) code-switching.
+- **Notes that read like a human wrote them**, not a transcript summary: the pipeline segments the conversation by topic, extracts structured facts, classifies the kind of meeting it was (standup, 1:1, planning, etc.), and synthesizes notes against a structure suited to that meeting type — not a single generic template for everything.
+- **An optional AI participant** that can quietly observe a live meeting and surface things worth flagging (an unresolved question, a decision nobody confirmed, a long stretch with no progress) based on configurable behavior/persona cards — advisor, facilitator, chairperson, or a fully custom one you write.
+- **Ask questions during or after a meeting.** A RAG chatbot answers from a tiered evidence pipeline: the current discussion topic, the full current-meeting transcript, linked related meetings, a vector search (pgvector) across your entire meeting history, and — if all else fails — a live web search, so the assistant will tell you when it doesn't know rather than confidently guessing.
+- **Cross-meeting memory.** Meetings can be linked, and past decisions/discussions surface automatically in relevant later conversations instead of staying siloed per-meeting.
+- **Calendar-aware reminders.** A companion Chrome extension reads your Google Calendar and reminds you shortly before an in-room meeting starts (online meetings are handled by the bot joining directly, so no reminder is needed there).
+- **Zero-knowledge end-to-end encryption**, opt-in per user: meeting content is encrypted client-side (AES-256-GCM + ECC key wrapping) so the server stores data it cannot itself read.
+- **Runs as a native desktop app** (Tauri, macOS/Windows) with system tray, notifications, and OS-level deep links for auth — not just a browser tab you have to keep open.
 
-## Features
+## Architecture
 
-- **Real-time Transcription:** Get a live transcript of your meeting as it happens (~1-2s latency).
-- **Hinglish Support:** Auto language detection for Hindi/English code-switching.
-- **AI-Powered Summaries:** Generate summaries of your meetings using Claude, Groq, or Ollama.
-- **Web-Based:** Works on any modern browser (Chrome, Firefox, Safari, Edge).
-- **Open Source:** Meeting Co-Pilot is open source and free to use.
+```
+┌────────────────────────────┐      ┌──────────────────────────────┐
+│  Desktop App (Tauri)        │      │  Recall.ai Bot                │
+│  React + TanStack Router    │      │  (joins Zoom / Meet / Teams)  │
+│  • Room-mic capture          │      │  • Records & streams audio    │
+│  • Live notes & chat UI      │      └───────────────┬────────────────┘
+│  • Overlay window            │                      │ webhook (HMAC-verified)
+└──────────────┬───────────────┘                      │
+               │ WebSocket (audio + live transcript)   │
+               ▼                                       ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  Backend — FastAPI                                                   │
+│                                                                       │
+│  Audio pipeline:  VAD → rolling buffer → cloud ASR                   │
+│                   (Groq Whisper / Deepgram / ElevenLabs, w/ fallback)│
+│                   → speaker alignment/diarization                    │
+│                                                                       │
+│  Notes pipeline:  segment by topic → extract facts →                 │
+│                   classify meeting type → synthesize → validate      │
+│                                                                       │
+│  Chat / RAG:      reformulate query → classify intent →              │
+│                   tiered evidence retrieval → streamed answer        │
+│                                                                       │
+│  AI participant:  live pydantic-ai agent, persona-driven,            │
+│                   deterministic guardrails on top of LLM output      │
+│                                                                       │
+│  Also:  auth (Google OAuth) · RBAC · credits/billing · calendar      │
+│         integration · E2EE · analytics · Celery background jobs      │
+└───────────────┬───────────────────────┬──────────────────────────────┘
+                │                       │
+                ▼                       ▼
+      ┌─────────────────┐     ┌──────────────────┐
+      │ PostgreSQL       │     │ Redis             │
+      │ + pgvector        │     │ (queues, cache,   │
+      │ (meetings, notes, │     │  credit ledger,   │
+      │  embeddings)       │     │  pub/sub)          │
+      └─────────────────┘     └──────────────────┘
+```
 
-## System Architecture
+A **Chrome extension** sits alongside this as a lightweight calendar-reminder utility — it doesn't do audio capture; that's handled by the desktop app (in-room) or the Recall.ai bot (online calls).
 
-Meeting Co-Pilot is a web-based application.
-- **Frontend**: Next.js (React) application with AudioWorklet for real-time audio capture.
-- **Backend**: Python FastAPI server with WebSocket streaming, VAD, and Groq Whisper API.
-- **Database**: PostgreSQL for meeting storage.
+## Tech stack
 
-## Installation
+| Layer | Technology |
+|---|---|
+| Desktop app | React 19, TypeScript, Vite, TanStack Router/Query, Tailwind CSS, Tauri 2 (Rust shell) |
+| Backend API | Python, FastAPI, Pydantic v2, WebSockets |
+| AI / LLM | `pydantic-ai`, with Anthropic, OpenAI, Google Gemini, and Groq as interchangeable providers behind a fallback-aware gateway |
+| Transcription | Groq Whisper (primary), Deepgram / ElevenLabs (fallback), custom VAD |
+| Database | PostgreSQL with `pgvector` for semantic search |
+| Background jobs | Celery + Redis (also used for caching and pub/sub) |
+| Meeting bot | [Recall.ai](https://www.recall.ai/) for joining Zoom/Meet/Teams |
+| Browser companion | Chrome extension (Manifest V3) |
+| Deployment | Docker, targeting Google Cloud Run |
 
-### Running with Docker (Recommended)
+## Project structure
 
-1. Ensure Docker is installed.
-2. Run the start script:
-   ```bash
-   ./run-docker.sh
-   ```
-   This will start both the frontend and backend services.
-   Access the app at `http://localhost:3118`.
+```
+backend/          FastAPI service — transcription, notes, chat/RAG, AI participant,
+                   Recall.ai bot orchestration, auth, credits, calendar, E2EE
+frontend-v2/       Current desktop app (Tauri + React + Vite) — actively developed
+frontend/          Legacy Next.js web client, superseded by frontend-v2 — kept for
+                   reference, not the app to build on
+chrome-extension/  Calendar-reminder browser extension (Manifest V3)
+pnyx-docs/         Architecture notes, feature specs, and design docs
+docs/              Misc supplementary docs
+```
 
-### Manual Installation
+> **If you're building on this repo:** use `frontend-v2/`, not `frontend/`. The Next.js
+> client under `frontend/` predates the move to a Tauri desktop app and is not
+> where active development happens.
 
-#### Backend
-1. Navigate to `/backend`.
-2. Install Python dependencies: `pip install -r requirements.txt`.
-3. Run the server: `python app/main.py`.
+## Getting started
 
-#### Frontend
-1. Navigate to `/frontend`.
-2. Install dependencies: `pnpm install`.
-3. Run the dev server: `pnpm run dev`.
+### Backend
 
-For more details, see the [Architecture documentation](docs/architecture.md).
+```bash
+cd backend
+cp .env.example .env        # fill in your API keys (see below)
+docker compose up --build   # Postgres, Redis, API, Celery worker/beat
+```
 
-## For Developers
+The API is served at `http://localhost:5167` (interactive docs at `/docs`).
 
-If you want to contribute to Meeting Co-Pilot or build it from source, you'll need Node.js and Python installed. For detailed build instructions, please see the [Building from Source guide](docs/BUILDING.md).
+For a non-Docker local setup (Python 3.11 required), see [`backend/README.dev.md`](backend/README.dev.md).
+
+You'll need your own API keys for at least one LLM provider (Anthropic, OpenAI, Gemini, or Groq) and one ASR provider (Groq is the default). Optional integrations — Recall.ai (meeting bot), Google OAuth (auth/calendar), GCP Cloud Storage — are only required if you want those specific features.
+
+### Desktop app
+
+```bash
+cd frontend-v2
+bun install
+bun run tauri:dev
+```
+
+This launches the native desktop shell against your local backend. To run just the web UI without the desktop wrapper, use `bun run dev` (served on port 3118).
+
+### Chrome extension
+
+See [`chrome-extension/README.md`](chrome-extension/README.md) for sideloading instructions.
+
+## Documentation
+
+Deeper architecture notes, feature design docs, and implementation plans live in [`pnyx-docs/`](pnyx-docs/).
 
 ## Contributing
 
-We welcome contributions from the community! If you have any questions or suggestions, please open an issue or submit a pull request. Please follow the established project structure and guidelines. For more details, refer to the [CONTRIBUTING.md](CONTRIBUTING.md) file.
+Contributions are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md) for the workflow.
 
 ## License
 
-MIT License - Feel free to use this project for your own purposes.
+MIT — see [`LICENSE.md`](LICENSE.md).
 
 ## Acknowledgments
 
-- Forked from [Meetily](https://github.com/Zackriya-Solutions/meeting-minutes) by Zackriya Solutions.
-- Uses [Groq Whisper API](https://groq.com/) for real-time transcription.
-- Uses [Whisper.cpp](https://github.com/ggerganov/whisper.cpp) for local transcription option.
-
+Pnyx started as a fork of [Meetily](https://github.com/Zackriya-Solutions/meeting-minutes) by Zackriya Solutions and has since diverged substantially — real-time cloud transcription, a Recall.ai-based meeting bot, an AI meeting participant, RAG-based chat over meeting history, and a Tauri desktop app were all built on top of that starting point. Thanks to the Meetily team for the foundation.

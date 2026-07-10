@@ -1,152 +1,73 @@
-# Contributing to Meeting Minutes Updates
+# Contributing to Pnyx
 
-Thank you for your interest in contributing to Meetily! This document provides guidelines and instructions for contributing to this project.
+Thanks for your interest in contributing! This document covers the workflow for
+proposing changes.
 
-## Development Workflow
+## Development workflow
 
-### Branch Strategy
+### Branch strategy
 
-- `main` - Production branch
-- `devtest` - Development and testing branch
-- Feature branches should be created from `devtest`
+- `main` — stable branch
+- Feature branches — created from `main`, named `feature/<short-description>` or
+  `fix/<short-description>`
 
-### Getting Started
+### Getting started
 
 1. Fork the repository
 2. Clone your fork:
    ```bash
-   git clone https://github.com/YOUR_USERNAME/meeting-minutes.git
+   git clone https://github.com/YOUR_USERNAME/Pnyx.git
    ```
 3. Add the original repository as upstream:
    ```bash
-   git remote add upstream https://github.com/Zackriya-Solutions/meeting-minutes.git
+   git remote add upstream https://github.com/meinhoongagan/Pnyx.git
    ```
-4. Create a new branch from `devtest`:
+4. Create a branch from `main`:
    ```bash
-   git checkout devtest
-   git pull upstream devtest
+   git checkout main
+   git pull upstream main
    git checkout -b feature/your-feature-name
    ```
+5. Set up the backend (see [`backend/README.md`](backend/README.md)) and the desktop
+   app (see [`frontend-v2/README.md`](frontend-v2/README.md))
 
-### Development Process
+### Development process
 
-1. Always start your work from the `devtest` branch
-2. Create a new branch for each feature/fix
-3. Make your changes
-4. Write or update tests as needed
-5. Ensure all tests pass
-6. Update documentation if necessary
+1. Branch from `main` for each feature/fix
+2. Make your changes, keeping the diff focused on the stated goal
+3. Update relevant documentation if behavior changes
+4. Test your changes end-to-end where practical, not just type-checking
 
-### Issue Creation
+### Before opening a PR
 
-Before starting work on a new feature or bug fix:
+- Check whether an existing issue covers what you're working on; if not, open one
+  describing the problem before large changes
+- Make sure the backend starts cleanly (`docker compose up --build` in `backend/`)
+  and, if you touched the desktop app, that `bun run tauri:dev` works in `frontend-v2/`
 
-1. Check if an issue already exists
-2. If not, create a new issue with:
-   - Clear title
-   - Detailed description
-   - Steps to reproduce (for bugs)
-   - Expected behavior
-   - Screenshots (if applicable)
-   - Labels (bug, enhancement, etc.)
+### Pull request process
 
-### Pull Request Process
-
-1. Create a PR from your feature branch to `devtest`
-2. Link the PR to the related issue using the issue number (e.g., "Fixes #123")
-3. Fill out the PR template completely
+1. Open a PR against `main`
+2. Reference any related issue (e.g. "Fixes #123")
+3. Describe what changed and why, not just what
 4. Ensure CI checks pass
-5. Request review from at least one maintainer
-6. Address any review comments
-7. Once approved, the PR will be merged into `devtest`
+5. Address review feedback
 
-### PR Template
-
-```markdown
-## Description
-[Describe your changes here]
-
-## Related Issue
-[Link to the issue this PR addresses]
-
-## Type of Change
-- [ ] Bug fix
-- [ ] New feature
-- [ ] Documentation update
-- [ ] Performance improvement
-- [ ] Code refactoring
-- [ ] Other (please describe)
-
-## Testing
-- [ ] Unit tests added/updated
-- [ ] Manual testing performed
-- [ ] All tests pass
-
-## Documentation
-- [ ] Documentation updated
-- [ ] No documentation needed
-
-## Checklist
-- [ ] Code follows project style
-- [ ] Self-reviewed the code
-- [ ] Added comments for complex code
-- [ ] Updated README if needed
-```
-
-## Code Style
-
-- Follow the existing code style
-- Use meaningful variable and function names
-- Add comments for complex logic
-- Keep functions small and focused
-- Write clear commit messages
-
-## Commit Message Format
+## Commit message format
 
 ```
 <type>(<scope>): <subject>
-
-<body>
-
-<footer>
 ```
 
-Types:
-- feat: New feature
-- fix: Bug fix
-- docs: Documentation changes
-- style: Code style changes
-- refactor: Code refactoring
-- test: Adding/updating tests
-- chore: Maintenance tasks
+Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`.
 
-## Testing
+## Code style
 
-- Write unit tests for new features
-- Update existing tests when modifying code
-- Ensure all tests pass before submitting PR
-- Include integration tests for complex features
-
-## Documentation
-
-- Update documentation for new features
-- Keep README up to date
-- Document API changes
-- Add comments for complex code
-
-## Review Process
-
-1. PRs require at least one review
-2. Address all review comments
-3. Keep the PR up to date with `devtest`
-4. Squash commits if requested
-
-## Getting Help
-
-- Create an issue for questions
-- Join our community chat
-- Contact maintainers
+- Match the existing style in the file/module you're editing
+- Prefer clear naming over comments; comment only non-obvious *why*, not *what*
+- Keep changes scoped — avoid unrelated refactors in the same PR
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the project's MIT License. 
+By contributing, you agree that your contributions will be licensed under the
+project's MIT License.
